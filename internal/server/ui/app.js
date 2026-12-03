@@ -572,8 +572,34 @@ function resolvePermission(id, status, message) {
   if (!card) return;
   const actions = card.querySelector(".actions");
   if (actions) actions.remove();
-  const label = status === "allowed" ? "Allowed" : "Denied";
-  card.appendChild(el("div", `decision ${status}`, message ? `${label} · ${message}` : label));
+  const decision = el("div", `decision ${status}`);
+  if (status === "allowed") {
+    decision.append(checkIcon());
+    decision.title = "Allowed";
+  } else {
+    decision.append("Denied");
+  }
+  if (message) decision.append(` · ${message}`);
+  card.appendChild(decision);
+}
+
+function checkIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Allowed");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M5 12.5l4.5 4.5L19 7.5");
+  svg.append(path);
+  return svg;
 }
 
 // ---- wiring ----------------------------------------------------------------
