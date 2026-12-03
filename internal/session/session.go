@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,6 +33,7 @@ var (
 	ErrConflict        = errors.New("conflict")
 	ErrNotRunning      = errors.New("session is not processing an input")
 	ErrInvalid         = errors.New("invalid request")
+	ErrNoPermission    = errors.New("no such pending permission request")
 )
 
 // Status of a session.
@@ -57,6 +59,11 @@ const (
 const (
 	// EventStatus reports a session state change; see StreamEvent.Status.
 	EventStatus harness.EventType = "status"
+	// EventPermissionRequest asks the client to approve a tool use
+	// (permission_mode "ask"). Answer it with Manager.Respond.
+	EventPermissionRequest harness.EventType = "permission_request"
+	// EventPermissionResponse records the decision ("allowed" or "denied").
+	EventPermissionResponse harness.EventType = "permission_response"
 )
 
 // Config controls manager behaviour.
@@ -85,11 +92,12 @@ type CreateOptions struct {
 	// ID is the session id chosen by the client. When empty, a random UUID
 	// is generated.
 	ID             string
-	Harness        string
+	Agent          string
 	WorkDir        string
 	Model          string
 	PermissionMode string
 	MCPServers     map[string]harness.MCPServer
+	Env            map[string]string
 }
 
 // Result is the outcome of one input sent to a session.
@@ -138,6 +146,10 @@ type StreamEvent struct {
 	// reason); then "idle"; and "closed" when the session goes away.
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
+	// RequestID and Input are set on permission_request and
+	// permission_response events.
+	RequestID string          `json:"request_id,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
 	harness.Event
 }
 
@@ -151,12 +163,14 @@ type Session struct {
 	model          string
 	permissionMode harness.PermissionMode
 	mcpServers     map[string]harness.MCPServer
+	env            map[string]string
 	nativeID       string
 	status         Status
 	createdAt      time.Time
 	updatedAt      time.Time
 	last           *Result
 	cancel         context.CancelFunc
+	permissions    map[string]*pendingPermission
 
 	events  []StreamEvent
 	maxEv   int
@@ -167,15 +181,20 @@ type Session struct {
 // Info is a JSON-friendly snapshot of a session.
 type Info struct {
 	ID             string                 `json:"id"`
-	Harness        string                 `json:"harness"`
+	Agent          string                 `json:"agent"`
 	WorkDir        string                 `json:"workdir"`
 	Model          string                 `json:"model,omitempty"`
 	PermissionMode harness.PermissionMode `json:"permission_mode"`
 	MCPServers     []string               `json:"mcp_servers,omitempty"`
-	Status         Status                 `json:"status"`
-	LastResult     *Result                `json:"last_result,omitempty"`
-	CreatedAt      time.Time              `json:"created_at"`
-	UpdatedAt      time.Time              `json:"updated_at"`
+	// Env lists the names of the session's env variables; values may be
+	// secrets and are never returned.
+	Env        []string `json:"env,omitempty"`
+	Status     Status   `json:"status"`
+	LastResult *Result  `json:"last_result,omitempty"`
+	// PendingPermissions lists permission requests waiting for an answer.
+	PendingPermissions []PermissionInfo `json:"pending_permissions,omitempty"`
+	CreatedAt          time.Time        `json:"created_at"`
+	UpdatedAt          time.Time        `json:"updated_at"`
 }
 
 // ID returns the session id.
@@ -186,7 +205,7 @@ func (s *Session) Info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	in := Info{
-		ID: s.id, Harness: s.h.Name(), WorkDir: s.workDir, Model: s.model,
+		ID: s.id, Agent: s.h.Name(), WorkDir: s.workDir, Model: s.model,
 		PermissionMode: s.permissionMode, Status: s.status,
 		CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}
@@ -194,11 +213,21 @@ func (s *Session) Info() Info {
 		r := *s.last
 		in.LastResult = &r
 	}
+	for _, pp := range s.permissions {
+		in.PendingPermissions = append(in.PendingPermissions, pp.info)
+	}
+	sort.Slice(in.PendingPermissions, func(i, j int) bool {
+		return in.PendingPermissions[i].CreatedAt.Before(in.PendingPermissions[j].CreatedAt)
+	})
 	// Only names are exposed: server configs may contain secrets.
 	for name := range s.mcpServers {
 		in.MCPServers = append(in.MCPServers, name)
 	}
 	sort.Strings(in.MCPServers)
+	for name := range s.env {
+		in.Env = append(in.Env, name)
+	}
+	sort.Strings(in.Env)
 	return in
 }
 
@@ -247,11 +276,25 @@ func (s *Session) setStatusLocked(st Status) int64 {
 	return s.publishStatusLocked(string(st), "", harness.Event{Type: EventStatus})
 }
 
+// publishPermissionLocked publishes a permission_request/response event.
+func (s *Session) publishPermissionLocked(typ harness.EventType, id, status, text string, tool string, input json.RawMessage) {
+	s.nextSeq++
+	se := StreamEvent{Seq: s.nextSeq, Time: time.Now().UTC(), Status: status, RequestID: id, Input: input,
+		Event: harness.Event{Type: typ, Tool: tool, Text: text}}
+	s.appendLocked(se)
+}
+
 // publishStatusLocked is publishLocked with a status attached. It returns
 // the event's sequence number.
 func (s *Session) publishStatusLocked(status, errMsg string, ev harness.Event) int64 {
 	s.nextSeq++
 	se := StreamEvent{Seq: s.nextSeq, Time: time.Now().UTC(), Status: status, Error: errMsg, Event: ev}
+	s.appendLocked(se)
+	return se.Seq
+}
+
+// appendLocked adds an event to the log and fans it out. s.mu must be held.
+func (s *Session) appendLocked(se StreamEvent) {
 	s.events = append(s.events, se)
 	if over := len(s.events) - s.maxEv; over > 0 {
 		s.events = append(s.events[:0:0], s.events[over:]...)
@@ -267,7 +310,6 @@ func (s *Session) publishStatusLocked(status, errMsg string, ev harness.Event) i
 		}
 	}
 	s.updatedAt = se.Time
-	return se.Seq
 }
 
 // Manager owns all sessions.
@@ -384,16 +426,19 @@ func within(root, p string) bool {
 
 // Create starts a new idle session.
 func (m *Manager) Create(opts CreateOptions) (*Session, error) {
-	h, err := m.registry.Get(opts.Harness)
+	h, err := m.registry.Get(opts.Agent)
 	if err != nil {
-		return nil, fmt.Errorf("%w: unknown harness %q", ErrInvalid, opts.Harness)
+		return nil, fmt.Errorf("%w: unknown agent %q", ErrInvalid, opts.Agent)
 	}
 	if _, err := h.Binary(); err != nil {
-		return nil, fmt.Errorf("%w: harness %q is not installed on this server", ErrInvalid, opts.Harness)
+		return nil, fmt.Errorf("%w: agent %q is not installed on this server", ErrInvalid, opts.Agent)
 	}
 	pm, err := harness.ParsePermissionMode(opts.PermissionMode)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if pm == harness.PermissionAsk && !h.Capabilities().Approvals {
+		return nil, fmt.Errorf("%w: agent %q does not support permission_mode \"ask\"", ErrInvalid, h.Name())
 	}
 	if pm == harness.PermissionBypass && !m.cfg.AllowBypass {
 		return nil, fmt.Errorf("%w: permission_mode \"bypass\" is disabled on this server", ErrInvalid)
@@ -402,9 +447,13 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 		return nil, err
 	}
 	if len(opts.MCPServers) > 0 && !h.Capabilities().MCP {
-		return nil, fmt.Errorf("%w: harness %q does not support per-session mcp_servers", ErrInvalid, h.Name())
+		return nil, fmt.Errorf("%w: agent %q does not support per-session mcp_servers", ErrInvalid, h.Name())
 	}
 	mcp, err := harness.ValidateMCPServers(opts.MCPServers, m.cfg.AllowMCPStdio)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	env, err := harness.ValidateEnv(opts.Env)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -422,7 +471,7 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 	now := time.Now().UTC()
 	s := &Session{
 		id: id, h: h, workDir: wd, model: opts.Model,
-		permissionMode: pm, mcpServers: mcp, status: StatusIdle,
+		permissionMode: pm, mcpServers: mcp, env: env, status: StatusIdle,
 		createdAt: now, updatedAt: now, maxEv: m.cfg.EventBuffer, subs: map[chan StreamEvent]struct{}{},
 	}
 	m.mu.Lock()
@@ -434,7 +483,7 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 		return nil, ErrTooManySessions
 	}
 	m.sessions[s.id] = s
-	m.log.Info("session created", "session", s.id, "harness", h.Name(), "workdir", wd)
+	m.log.Info("session created", "session", s.id, "agent", h.Name(), "workdir", wd)
 	return s, nil
 }
 
@@ -548,8 +597,8 @@ func (m *Manager) Input(id string, cfg CreateOptions, input string) (*Pending, e
 				return m.Send(id, input)
 			}
 		}
-		if cfg.Harness == "" {
-			return nil, fmt.Errorf("%w: harness is required for the first input of a session", ErrInvalid)
+		if cfg.Agent == "" {
+			return nil, fmt.Errorf("%w: agent is required for the first input of a session", ErrInvalid)
 		}
 		cfg.ID = id
 		s, err := m.Create(cfg)
@@ -570,11 +619,11 @@ func (m *Manager) checkConfig(s *Session, cfg CreateOptions) error {
 	mismatch := func(field string) error {
 		return fmt.Errorf("%w: session %q already exists with a different %s", ErrConflict, s.id, field)
 	}
-	// A session is bound to the harness it started with for its whole life:
+	// A session is bound to the agent it started with for its whole life:
 	// conversation state lives inside that harness and cannot move.
-	if cfg.Harness != "" && cfg.Harness != s.h.Name() {
-		return fmt.Errorf("%w: session %q uses harness %q and cannot switch to %q; start a new session instead",
-			ErrConflict, s.id, s.h.Name(), cfg.Harness)
+	if cfg.Agent != "" && cfg.Agent != s.h.Name() {
+		return fmt.Errorf("%w: session %q uses agent %q and cannot switch to %q; start a new session instead",
+			ErrConflict, s.id, s.h.Name(), cfg.Agent)
 	}
 	if cfg.WorkDir != "" {
 		wd, err := m.ResolveWorkDir(cfg.WorkDir)
@@ -606,6 +655,15 @@ func (m *Manager) checkConfig(s *Session, cfg CreateOptions) error {
 			return mismatch("mcp_servers")
 		}
 	}
+	if cfg.Env != nil {
+		env, err := harness.ValidateEnv(cfg.Env)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		if !reflect.DeepEqual(env, s.env) {
+			return mismatch("env")
+		}
+	}
 	return nil
 }
 
@@ -634,7 +692,10 @@ func (m *Manager) Send(id, input string) (*Pending, error) {
 	p := &Pending{s: s, res: res, done: make(chan struct{})}
 	req := harness.Request{
 		Prompt: input, WorkDir: s.workDir, Model: s.model, PermissionMode: s.permissionMode,
-		NativeSessionID: s.nativeID, MCPServers: s.mcpServers,
+		NativeSessionID: s.nativeID, MCPServers: s.mcpServers, Env: s.env,
+	}
+	if s.permissionMode == harness.PermissionAsk {
+		req.Approve = s.approve
 	}
 	s.last = res
 	s.cancel = cancel
@@ -684,9 +745,9 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 		res.Status, res.Error = ResultFailed, "timed out"
 	case err != nil:
 		res.Status, res.Error = ResultFailed, err.Error()
-		m.log.Warn("harness failed", "session", s.id, "err", err)
+		m.log.Warn("agent failed", "session", s.id, "err", err)
 	case out.IsError:
-		res.Status, res.Error, res.Output = ResultFailed, "harness reported an error", out.Text
+		res.Status, res.Error, res.Output = ResultFailed, "agent reported an error", out.Text
 	default:
 		res.Status, res.Output = ResultCompleted, out.Text
 	}
@@ -772,4 +833,75 @@ func newUUID() string {
 	b[8] = b[8]&0x3f | 0x80 // RFC 4122 variant
 	h := hex.EncodeToString(b[:])
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+// PermissionInfo describes a permission request waiting for an answer.
+type PermissionInfo struct {
+	RequestID string          `json:"request_id"`
+	Tool      string          `json:"tool"`
+	Title     string          `json:"title,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type pendingPermission struct {
+	info     PermissionInfo
+	decision chan harness.PermissionDecision // buffered, size 1
+}
+
+// approve is the harness.Request.Approve callback for permission_mode "ask".
+// It publishes a permission_request event and waits for Manager.Respond, or
+// denies when the input ends (cancel, timeout, session closed).
+func (s *Session) approve(ctx context.Context, req harness.PermissionRequest) harness.PermissionDecision {
+	pp := &pendingPermission{
+		info: PermissionInfo{RequestID: newUUID(), Tool: req.Tool, Title: req.Title, Input: req.Input,
+			CreatedAt: time.Now().UTC()},
+		decision: make(chan harness.PermissionDecision, 1),
+	}
+	id := pp.info.RequestID
+	s.mu.Lock()
+	if s.permissions == nil {
+		s.permissions = map[string]*pendingPermission{}
+	}
+	s.permissions[id] = pp
+	s.publishPermissionLocked(EventPermissionRequest, id, "pending", req.Title, req.Tool, req.Input)
+	s.mu.Unlock()
+
+	select {
+	case d := <-pp.decision:
+		return d
+	case <-ctx.Done():
+		s.mu.Lock()
+		if _, ok := s.permissions[id]; ok {
+			delete(s.permissions, id)
+			s.publishPermissionLocked(EventPermissionResponse, id, "denied", "no answer before the input ended", req.Tool, nil)
+		}
+		s.mu.Unlock()
+		return harness.PermissionDecision{Message: "No answer from the openh client."}
+	}
+}
+
+// Respond answers a pending permission request of session id.
+func (m *Manager) Respond(id, requestID string, allow bool, message string) error {
+	s, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	if len(message) > 4096 {
+		return fmt.Errorf("%w: message too long", ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pp, ok := s.permissions[requestID]
+	if !ok {
+		return ErrNoPermission
+	}
+	delete(s.permissions, requestID)
+	status := "denied"
+	if allow {
+		status = "allowed"
+	}
+	s.publishPermissionLocked(EventPermissionResponse, requestID, status, message, pp.info.Tool, nil)
+	pp.decision <- harness.PermissionDecision{Allow: allow, Message: message}
+	return nil
 }

@@ -21,7 +21,10 @@ func (a *Antigravity) Binary() (string, error) { return lookBinary(a.Path, "agy"
 // Capabilities: agy only reads MCP servers from its global config
 // (~/.gemini/config/mcp_config.json) and has no per-invocation flag, so
 // per-session MCP servers are not supported.
-func (a *Antigravity) Capabilities() Capabilities { return Capabilities{MCP: false} }
+//
+// permission_mode "ask" runs `agy acp` instead of print mode, so permission
+// prompts arrive as ACP session/request_permission calls.
+func (a *Antigravity) Capabilities() Capabilities { return Capabilities{MCP: false, Approvals: true} }
 
 func (a *Antigravity) args(req Request) []string {
 	// "--print=VALUE" binds the prompt to the flag, so a prompt beginning
@@ -49,7 +52,11 @@ func (a *Antigravity) Run(ctx context.Context, req Request, emit func(Event)) (R
 	if err != nil {
 		return Result{}, err
 	}
-	return runCommand(ctx, command{bin: bin, args: a.args(req), dir: req.WorkDir},
+	if req.PermissionMode == PermissionAsk {
+		return runCommand(ctx, command{bin: bin, args: []string{"acp"}, dir: req.WorkDir, interactive: true, env: req.Env},
+			newACPParser(req), emit)
+	}
+	return runCommand(ctx, command{bin: bin, args: a.args(req), dir: req.WorkDir, env: req.Env},
 		&agyParser{nativeID: req.NativeSessionID}, emit)
 }
 

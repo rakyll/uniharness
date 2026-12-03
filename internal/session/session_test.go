@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -57,7 +58,7 @@ func TestSessionLifecycle(t *testing.T) {
 	f := &fakeHarness{reqs: make(chan harness.Request, 4)}
 	m, root := newTestManager(t, f)
 
-	s, err := m.Create(CreateOptions{Harness: "fake"})
+	s, err := m.Create(CreateOptions{Agent: "fake"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestSessionLifecycle(t *testing.T) {
 func TestBusyAndCancel(t *testing.T) {
 	f := &fakeHarness{block: make(chan struct{})}
 	m, _ := newTestManager(t, f)
-	s, _ := m.Create(CreateOptions{Harness: "fake"})
+	s, _ := m.Create(CreateOptions{Agent: "fake"})
 	p1, err := m.Send(s.ID(), "long")
 	if err != nil {
 		t.Fatal(err)
@@ -177,18 +178,18 @@ func TestWorkDirValidation(t *testing.T) {
 func TestCreateValidation(t *testing.T) {
 	m, _ := newTestManager(t, &fakeHarness{})
 	bad := []CreateOptions{
-		{Harness: "nope"},
-		{Harness: "fake", PermissionMode: "bypass"}, // not allowed by config
-		{Harness: "fake", PermissionMode: "yolo"},
-		{Harness: "fake", Model: "--dangerously-skip-permissions"},
-		{Harness: "fake", Model: "a b"},
+		{Agent: "nope"},
+		{Agent: "fake", PermissionMode: "bypass"}, // not allowed by config
+		{Agent: "fake", PermissionMode: "yolo"},
+		{Agent: "fake", Model: "--dangerously-skip-permissions"},
+		{Agent: "fake", Model: "a b"},
 	}
 	for _, o := range bad {
 		if _, err := m.Create(o); err == nil {
 			t.Errorf("Create(%+v) succeeded, want error", o)
 		}
 	}
-	if _, err := m.Create(CreateOptions{Harness: "fake", Model: "claude-sonnet-4.5"}); err != nil {
+	if _, err := m.Create(CreateOptions{Agent: "fake", Model: "claude-sonnet-4.5"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -199,10 +200,10 @@ func TestMCPServers(t *testing.T) {
 	remote := map[string]harness.MCPServer{"remote": {URL: "https://mcp.example.com/mcp", Headers: map[string]string{"Authorization": "Bearer secret"}}}
 	stdio := map[string]harness.MCPServer{"fs": {Command: "npx"}}
 
-	if _, err := m.Create(CreateOptions{Harness: "fake", MCPServers: stdio}); err == nil {
+	if _, err := m.Create(CreateOptions{Agent: "fake", MCPServers: stdio}); err == nil {
 		t.Fatal("stdio MCP must be rejected by default")
 	}
-	s, err := m.Create(CreateOptions{Harness: "fake", MCPServers: remote})
+	s, err := m.Create(CreateOptions{Agent: "fake", MCPServers: remote})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +219,7 @@ func TestMCPServers(t *testing.T) {
 
 func TestReapIdle(t *testing.T) {
 	m, _ := newTestManager(t, &fakeHarness{})
-	s, _ := m.Create(CreateOptions{Harness: "fake"})
+	s, _ := m.Create(CreateOptions{Agent: "fake"})
 	m.reapIdle(time.Now().Add(48 * time.Hour))
 	if _, err := m.Get(s.ID()); err != ErrNotFound {
 		t.Fatal("idle session was not reaped")
@@ -229,30 +230,30 @@ func TestSessionIDs(t *testing.T) {
 	m, _ := newTestManager(t, &fakeHarness{})
 	uuidRE := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
-	a, err := m.Create(CreateOptions{Harness: "fake"})
+	a, err := m.Create(CreateOptions{Agent: "fake"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := m.Create(CreateOptions{Harness: "fake"})
+	b, _ := m.Create(CreateOptions{Agent: "fake"})
 	if !uuidRE.MatchString(a.ID()) || a.ID() == b.ID() {
 		t.Fatalf("generated ids %q, %q are not distinct v4 UUIDs", a.ID(), b.ID())
 	}
 
-	c, err := m.Create(CreateOptions{ID: "my-session_1.0", Harness: "fake"})
+	c, err := m.Create(CreateOptions{ID: "my-session_1.0", Agent: "fake"})
 	if err != nil || c.ID() != "my-session_1.0" {
 		t.Fatalf("custom id: %v %v", c, err)
 	}
-	if _, err := m.Create(CreateOptions{ID: "my-session_1.0", Harness: "fake"}); err != ErrExists {
+	if _, err := m.Create(CreateOptions{ID: "my-session_1.0", Agent: "fake"}); err != ErrExists {
 		t.Fatalf("duplicate id err = %v, want ErrExists", err)
 	}
 	for _, bad := range []string{"-x", ".x", "a/b", "a b", "../x", strings.Repeat("a", 129)} {
-		if _, err := m.Create(CreateOptions{ID: bad, Harness: "fake"}); err == nil {
+		if _, err := m.Create(CreateOptions{ID: bad, Agent: "fake"}); err == nil {
 			t.Errorf("id %q accepted", bad)
 		}
 	}
 	// Ids are reusable after the session is deleted.
 	_ = m.Delete("my-session_1.0")
-	if _, err := m.Create(CreateOptions{ID: "my-session_1.0", Harness: "fake"}); err != nil {
+	if _, err := m.Create(CreateOptions{ID: "my-session_1.0", Agent: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -261,7 +262,7 @@ func TestInputCreatesSession(t *testing.T) {
 	m, _ := newTestManager(t, &fakeHarness{})
 
 	// No id: a new session with a generated id.
-	p, err := m.Input("", CreateOptions{Harness: "fake"}, "hello")
+	p, err := m.Input("", CreateOptions{Agent: "fake"}, "hello")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +278,7 @@ func TestInputCreatesSession(t *testing.T) {
 	}
 	<-p2.Done()
 	// Matching config is fine, a different one is a conflict.
-	if p3, err := m.Input(id, CreateOptions{Harness: "fake", PermissionMode: "default"}, "x"); err != nil {
+	if p3, err := m.Input(id, CreateOptions{Agent: "fake", PermissionMode: "default"}, "x"); err != nil {
 		t.Fatalf("matching config: %v", err)
 	} else {
 		<-p3.Done()
@@ -302,7 +303,7 @@ func TestInputConcurrentFirstInputs(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := m.Input("shared", CreateOptions{Harness: "fake"}, "hi")
+			_, err := m.Input("shared", CreateOptions{Agent: "fake"}, "hi")
 			switch {
 			case err == nil:
 				created.Add(1)
@@ -316,5 +317,152 @@ func TestInputConcurrentFirstInputs(t *testing.T) {
 	wg.Wait()
 	if created.Load() != 1 || busy.Load() != 7 || len(m.List()) != 1 {
 		t.Fatalf("created=%d busy=%d sessions=%d", created.Load(), busy.Load(), len(m.List()))
+	}
+}
+
+// askingHarness asks for permission once per input and reports the answer.
+type askingHarness struct{}
+
+func (askingHarness) Name() string            { return "asker" }
+func (askingHarness) DisplayName() string     { return "Asker" }
+func (askingHarness) Binary() (string, error) { return "/bin/true", nil }
+func (askingHarness) Capabilities() harness.Capabilities {
+	return harness.Capabilities{Approvals: true}
+}
+func (askingHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	d := req.Approve(ctx, harness.PermissionRequest{Tool: "Bash", Title: "rm -rf build", Input: json.RawMessage(`{"command":"rm -rf build"}`)})
+	if ctx.Err() != nil {
+		return harness.Result{}, ctx.Err()
+	}
+	if d.Allow {
+		return harness.Result{Text: "allowed"}, nil
+	}
+	return harness.Result{Text: "denied: " + d.Message}, nil
+}
+
+func waitPending(t *testing.T, s *Session) PermissionInfo {
+	t.Helper()
+	for i := 0; i < 500; i++ {
+		if pp := s.Info().PendingPermissions; len(pp) == 1 {
+			return pp[0]
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no pending permission request")
+	return PermissionInfo{}
+}
+
+func TestPermissionApprovals(t *testing.T) {
+	root := t.TempDir()
+	m, err := NewManager(Config{AllowedRoots: []string{root}}, harness.NewRegistry(askingHarness{}, &fakeHarness{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Shutdown)
+
+	// "ask" needs a harness that supports approvals.
+	if _, err := m.Input("", CreateOptions{Agent: "fake", PermissionMode: "ask"}, "x"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ask on fake harness err = %v", err)
+	}
+
+	for _, allow := range []bool{true, false} {
+		p, err := m.Input("", CreateOptions{Agent: "asker", PermissionMode: "ask"}, "clean up")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := p.Session()
+		pi := waitPending(t, s)
+		if pi.Tool != "Bash" || pi.Title != "rm -rf build" || string(pi.Input) != `{"command":"rm -rf build"}` {
+			t.Fatalf("pending = %+v", pi)
+		}
+		if err := m.Respond(s.ID(), "unknown", true, ""); !errors.Is(err, ErrNoPermission) {
+			t.Fatalf("unknown request err = %v", err)
+		}
+		if err := m.Respond(s.ID(), pi.RequestID, allow, "not now"); err != nil {
+			t.Fatal(err)
+		}
+		<-p.Done()
+		want := "denied: not now"
+		if allow {
+			want = "allowed"
+		}
+		if got := p.Result().Output; got != want {
+			t.Fatalf("output = %q, want %q", got, want)
+		}
+		if len(s.Info().PendingPermissions) != 0 {
+			t.Fatal("pending permission not cleared")
+		}
+		// Answering twice is an error.
+		if err := m.Respond(s.ID(), pi.RequestID, true, ""); !errors.Is(err, ErrNoPermission) {
+			t.Fatalf("second answer err = %v", err)
+		}
+		replay, _, cancel := s.Subscribe(0)
+		cancel()
+		var seq []string
+		for _, ev := range replay {
+			if ev.Type == EventPermissionRequest || ev.Type == EventPermissionResponse {
+				if ev.RequestID != pi.RequestID {
+					t.Fatalf("event request_id = %q", ev.RequestID)
+				}
+				seq = append(seq, string(ev.Type)+":"+ev.Status)
+			}
+		}
+		wantSeq := "permission_request:pending permission_response:denied"
+		if allow {
+			wantSeq = "permission_request:pending permission_response:allowed"
+		}
+		if got := strings.Join(seq, " "); got != wantSeq {
+			t.Fatalf("events = %s, want %s", got, wantSeq)
+		}
+	}
+}
+
+func TestPermissionDeniedOnCancel(t *testing.T) {
+	m, err := NewManager(Config{AllowedRoots: []string{t.TempDir()}}, harness.NewRegistry(askingHarness{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Shutdown)
+	p, err := m.Input("", CreateOptions{Agent: "asker", PermissionMode: "ask"}, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitPending(t, p.Session())
+	if err := m.Cancel(p.Session().ID()); err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	if p.Result().Status != ResultCanceled || len(p.Session().Info().PendingPermissions) != 0 {
+		t.Fatalf("result = %+v, pending = %v", p.Result(), p.Session().Info().PendingPermissions)
+	}
+}
+
+func TestSessionEnv(t *testing.T) {
+	f := &fakeHarness{reqs: make(chan harness.Request, 2)}
+	m, _ := newTestManager(t, f)
+	env := map[string]string{"ANTHROPIC_API_KEY": "sk-secret", "DEBUG": "1"}
+	p, err := m.Input("envy", CreateOptions{Agent: "fake", Env: env}, "hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	if r := <-f.reqs; r.Env["ANTHROPIC_API_KEY"] != "sk-secret" || r.Env["DEBUG"] != "1" {
+		t.Fatalf("env not passed to harness: %v", r.Env)
+	}
+	if got := p.Session().Info().Env; strings.Join(got, ",") != "ANTHROPIC_API_KEY,DEBUG" {
+		t.Fatalf("info env = %v, want names only", got)
+	}
+	// Repeating the same env is fine; a different one is a conflict.
+	if p2, err := m.Input("envy", CreateOptions{Env: env}, "again"); err != nil {
+		t.Fatal(err)
+	} else {
+		<-p2.Done()
+		<-f.reqs
+	}
+	if _, err := m.Input("envy", CreateOptions{Env: map[string]string{"DEBUG": "2"}}, "x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed env err = %v", err)
+	}
+	if _, err := m.Input("", CreateOptions{Agent: "fake", Env: map[string]string{"LD_PRELOAD": "/x.so"}}, "x"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("blocked env err = %v", err)
 	}
 }

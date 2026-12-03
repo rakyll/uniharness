@@ -1,5 +1,5 @@
 // Command openh runs the Open Harness server: a session-based HTTP API in
-// front of popular coding-agent harnesses (Claude Code, Codex, Antigravity CLI).
+// front of popular coding agents (Claude Code, Codex, Antigravity CLI).
 package main
 
 import (
@@ -40,7 +40,7 @@ func run() error {
 		allowStdio   = flag.Bool("allow-mcp-stdio", false, "allow sessions to configure stdio MCP servers (runs arbitrary local commands)")
 		maxSessions  = flag.Int("max-sessions", 100, "maximum number of live sessions")
 		idleTTL      = flag.Duration("idle-ttl", 24*time.Hour, "close sessions idle for longer than this")
-		inputTimeout = flag.Duration("input-timeout", 30*time.Minute, "maximum time a harness may spend on one input")
+		inputTimeout = flag.Duration("input-timeout", 30*time.Minute, "maximum time an agent may spend on one input")
 		rateLimit    = flag.Float64("rate-limit", 20, "requests per second per client IP (0 disables)")
 		tlsCert      = flag.String("tls-cert", "", "TLS certificate file")
 		tlsKey       = flag.String("tls-key", "", "TLS key file")
@@ -70,9 +70,9 @@ func run() error {
 	)
 	for _, h := range reg.List() {
 		if bin, err := h.Binary(); err == nil {
-			log.Info("harness available", "harness", h.Name(), "binary", bin)
+			log.Info("agent available", "agent", h.Name(), "binary", bin)
 		} else {
-			log.Warn("harness not installed", "harness", h.Name())
+			log.Warn("agent not installed", "agent", h.Name())
 		}
 	}
 

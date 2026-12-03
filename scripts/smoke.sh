@@ -1,16 +1,16 @@
 #!/bin/sh
 # Smoke test against a running openh server.
-# Usage: scripts/smoke.sh [harness] [base_url]
+# Usage: scripts/smoke.sh [agent] [base_url]
 set -eu
 H=${1:-antigravity}
 BASE=${2:-http://127.0.0.1:7777}
 JSON="Content-Type: application/json"
 
-echo "== harnesses"
-curl -sf "$BASE/v1/harnesses"
+echo "== agents"
+curl -sf "$BASE/v1/agents"
 
 echo "== input 1 (default mode; creates the $H session)"
-OUT=$(curl -sf -H "$JSON" -d "{\"harness\":\"$H\",\"permission_mode\":\"plan\",\"input\":\"Remember the number 42. Reply with just OK.\"}" "$BASE/v1/sessions")
+OUT=$(curl -sf -H "$JSON" -d "{\"agent\":\"$H\",\"permission_mode\":\"plan\",\"input\":\"Remember the number 42. Reply with just OK.\"}" "$BASE/v1/sessions")
 echo "$OUT"
 SID=$(echo "$OUT" | sed -n 's/^  "session_id": "\(.*\)",$/\1/p')
 echo "session: $SID"

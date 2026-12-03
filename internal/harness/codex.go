@@ -14,10 +14,13 @@ type Codex struct {
 	Path string
 }
 
-func (c *Codex) Name() string               { return "codex" }
-func (c *Codex) DisplayName() string        { return "OpenAI Codex" }
-func (c *Codex) Binary() (string, error)    { return lookBinary(c.Path, "codex") }
-func (c *Codex) Capabilities() Capabilities { return Capabilities{MCP: true} }
+func (c *Codex) Name() string            { return "codex" }
+func (c *Codex) DisplayName() string     { return "OpenAI Codex" }
+func (c *Codex) Binary() (string, error) { return lookBinary(c.Path, "codex") }
+
+// Capabilities: `codex exec` never asks for approval (it runs with a fixed
+// policy), so permission_mode "ask" is not supported.
+func (c *Codex) Capabilities() Capabilities { return Capabilities{MCP: true, Approvals: false} }
 
 func (c *Codex) args(req Request) []string {
 	args := []string{"exec", "--json", "--skip-git-repo-check"}
@@ -51,7 +54,7 @@ func (c *Codex) Run(ctx context.Context, req Request, emit func(Event)) (Result,
 	if err != nil {
 		return Result{}, err
 	}
-	return runCommand(ctx, command{bin: bin, args: c.args(req), dir: req.WorkDir},
+	return runCommand(ctx, command{bin: bin, args: c.args(req), dir: req.WorkDir, env: req.Env},
 		&codexParser{nativeID: req.NativeSessionID}, emit)
 }
 

@@ -45,13 +45,13 @@ func New(mgr *session.Manager, cfg Config) (*Server, error) {
 	s := &Server{mgr: mgr, log: cfg.Logger, limiter: newLimiter(cfg.RateLimit, burst)}
 
 	api := http.NewServeMux()
-	api.HandleFunc("GET /v1/harnesses", s.listHarnesses)
+	api.HandleFunc("GET /v1/agents", s.listAgents)
 	api.HandleFunc("POST /v1/sessions", s.sendInput)
-	api.HandleFunc("GET /v1/sessions", s.listSessions)
 	api.HandleFunc("GET /v1/sessions/{id}", s.getSession)
 	api.HandleFunc("DELETE /v1/sessions/{id}", s.deleteSession)
 	api.HandleFunc("POST /v1/sessions/{id}", s.sendInput)
 	api.HandleFunc("POST /v1/sessions/{id}/cancel", s.cancelInput)
+	api.HandleFunc("POST /v1/sessions/{id}/permission", s.answerPermission)
 	api.HandleFunc("GET /v1/sessions/{id}/events", s.streamEvents)
 
 	root := http.NewServeMux()
@@ -73,7 +73,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": Version})
 }
 
-type harnessInfo struct {
+type agentInfo struct {
 	Name         string               `json:"name"`
 	DisplayName  string               `json:"display_name"`
 	Available    bool                 `json:"available"`
@@ -81,20 +81,16 @@ type harnessInfo struct {
 	Capabilities harness.Capabilities `json:"capabilities"`
 }
 
-func (s *Server) listHarnesses(w http.ResponseWriter, r *http.Request) {
-	var out []harnessInfo
+func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
+	var out []agentInfo
 	for _, h := range s.mgr.Registry().List() {
-		hi := harnessInfo{Name: h.Name(), DisplayName: h.DisplayName(), Capabilities: h.Capabilities()}
+		hi := agentInfo{Name: h.Name(), DisplayName: h.DisplayName(), Capabilities: h.Capabilities()}
 		if bin, err := h.Binary(); err == nil {
 			hi.Available, hi.Binary = true, bin
 		}
 		out = append(out, hi)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"harnesses": out})
-}
-
-func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.mgr.List()})
+	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
 }
 
 func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
@@ -125,11 +121,12 @@ type inputRequest struct {
 	//   "stream"     respond with a Server-Sent Events stream until the harness is done
 	Mode string `json:"mode"`
 
-	Harness        string                       `json:"harness"`
+	Agent          string                       `json:"agent"`
 	WorkDir        string                       `json:"workdir"`
 	Model          string                       `json:"model"`
 	PermissionMode string                       `json:"permission_mode"`
 	MCPServers     map[string]harness.MCPServer `json:"mcp_servers"`
+	Env            map[string]string            `json:"env"`
 }
 
 // sendInput handles POST /v1/sessions (new session with a generated id) and
@@ -146,8 +143,8 @@ func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, err := s.mgr.Input(r.PathValue("id"), session.CreateOptions{
-		Harness: req.Harness, WorkDir: req.WorkDir, Model: req.Model,
-		PermissionMode: req.PermissionMode, MCPServers: req.MCPServers,
+		Agent: req.Agent, WorkDir: req.WorkDir, Model: req.Model,
+		PermissionMode: req.PermissionMode, MCPServers: req.MCPServers, Env: req.Env,
 	}, req.Input)
 	if err != nil {
 		s.writeSessionError(w, err)
@@ -178,6 +175,34 @@ func (s *Server) cancelInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "canceling"})
+}
+
+type permissionRequest struct {
+	RequestID string `json:"request_id"`
+	Decision  string `json:"decision"` // "allow" or "deny"
+	Message   string `json:"message"`  // optional; shown to the agent on deny
+}
+
+// answerPermission approves or denies a pending permission request of a
+// session in permission_mode "ask".
+func (s *Server) answerPermission(w http.ResponseWriter, r *http.Request) {
+	var req permissionRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Decision != "allow" && req.Decision != "deny" {
+		writeError(w, http.StatusBadRequest, "invalid_request", `decision must be "allow" or "deny"`)
+		return
+	}
+	if req.RequestID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request_id is required")
+		return
+	}
+	if err := s.mgr.Respond(r.PathValue("id"), req.RequestID, req.Decision == "allow", req.Message); err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"request_id": req.RequestID, "decision": req.Decision})
 }
 
 // ---- SSE ----------------------------------------------------------------------
@@ -327,6 +352,8 @@ func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, session.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "session not found")
+	case errors.Is(err, session.ErrNoPermission):
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, session.ErrBusy):
 		writeError(w, http.StatusConflict, "busy", err.Error())
 	case errors.Is(err, session.ErrClosed):

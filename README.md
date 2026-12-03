@@ -1,16 +1,16 @@
 # openh
 
-**openh** is an open source server that wraps popular coding-agent harnesses
+**openh** is an open source server that wraps popular coding agents
 behind a single, session-based HTTP API. Run Claude Code, OpenAI Codex, and the
 Antigravity CLI through the same endpoints, event stream, and session model.
 
-| Harness | `harness` id | CLI | Headless invocation |
+| Agent | `agent` id | CLI | Headless invocation |
 |---|---|---|---|
 | Claude Code | `claude` | `claude` | `claude -p --output-format stream-json --verbose [--resume ID]` (input on stdin) |
 | OpenAI Codex | `codex` | `codex` | `codex exec --json [...] [resume ID] -- INPUT` |
 | Antigravity CLI | `antigravity` | `agy` | `agy --print=INPUT --output-format stream-json [--conversation ID]` |
 
-Each harness keeps its own conversation state. openh tracks it internally and
+Each agent keeps its own conversation state. openh tracks it internally and
 resumes it on every input, so a session works as one continuous conversation.
 
 ## Quick start
@@ -22,47 +22,40 @@ go install github.com/rakyll/openh/cmd/openh@latest   # or `go install ./cmd/ope
 openh -root ~/src
 ```
 
-The API has no authentication: anyone who can reach the port can run agents
-on your machine. Keep openh on loopback (the default). See
-[Security model](#security-model).
-
 ```sh
 # The first input creates the session. Without an id in the URL, openh
 # generates a UUID and returns it as session_id.
-curl -s --json '{"harness":"claude","workdir":"/Users/me/src/app","input":"Summarize this repo"}' \
+curl -s --json '{"agent":"claude","workdir":"/Users/me/src/app","input":"Summarize this repo"}' \
   localhost:7777/v1/sessions
 # → {"session_id":"5f0c9d4e-…","status":"completed","input":"…","output":"…",…}
 
 # Or pick the session id yourself
-curl -s --json '{"harness":"claude","input":"Summarize this repo"}' \
+curl -s --json '{"agent":"claude","input":"Summarize this repo"}' \
   localhost:7777/v1/sessions/my-app
 
 # Follow-up inputs only need the session id
 curl -s --json '{"input":"Now add tests"}' localhost:7777/v1/sessions/my-app
 
-# Or stream the harness's events while it works
+# Or stream the agent's events while it works
 curl -N --json '{"input":"Run the tests","mode":"stream"}' localhost:7777/v1/sessions/my-app
 ```
 
 See [`scripts/demo.sh`](scripts/demo.sh) for a guided tour of every feature.
 It installs openh, starts it on a random local port, runs everything against
-an installed harness (`HARNESS=claude|codex|antigravity`), then cleans up.
+an installed agent (`AGENT=claude|codex|antigravity`), then cleans up.
 [`scripts/smoke.sh`](scripts/smoke.sh) is a shorter end-to-end check.
 
 ## API
 
-There is no authentication. POST requests must use `Content-Type: application/json`
-(`curl --json` sets it), and the `Host` header must be `localhost` or an IP address.
-
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/healthz` | Liveness check (no auth required) |
-| `GET` | `/v1/harnesses` | List harnesses, whether each is installed, and their capabilities |
+| `GET` | `/healthz` | Liveness check |
+| `GET` | `/v1/agents` | List agents, whether each is installed, and their capabilities |
 | `POST` | `/v1/sessions` | Send the first input of a new session with a generated id |
 | `POST` | `/v1/sessions/{id}` | Send an input to session `{id}`, creating it on its first input |
-| `GET` | `/v1/sessions` | List sessions |
 | `GET` | `/v1/sessions/{id}` | Get a session |
 | `POST` | `/v1/sessions/{id}/cancel` | Interrupt the input the session is working on |
+| `POST` | `/v1/sessions/{id}/permission` | Approve or deny a pending permission request |
 | `GET` | `/v1/sessions/{id}/events` | SSE stream of all session events (`?after=SEQ` or `Last-Event-ID`) |
 | `DELETE` | `/v1/sessions/{id}` | Close the session, canceling any in-flight input |
 
@@ -78,32 +71,33 @@ POST /v1/sessions/{id}        // or POST /v1/sessions to get a generated UUID
   "mode": "default",                  // default | background | stream
 
   // Session configuration, used when this input creates the session:
-  "harness": "codex",                 // required on the first input: claude | codex | antigravity
+  "agent": "codex",                 // required on the first input: claude | codex | antigravity
   "workdir": "/abs/path",             // optional; must be under a -root (default: the first root)
   "model": "gpt-5-codex",             // optional; passed through to the CLI
-  "permission_mode": "accept_edits",  // default | plan | accept_edits | bypass
-  "mcp_servers": { … }                // optional; see "MCP servers" below
+  "permission_mode": "accept_edits",  // default | plan | accept_edits | ask | bypass
+  "mcp_servers": { … },               // optional; see "MCP servers" below
+  "env": { "ANTHROPIC_API_KEY": "…" }  // optional; see "Environment variables" below
 }
 ```
 
 * **First input:** if no session `{id}` exists yet, or you post to
   `/v1/sessions`, openh creates the session from the configuration fields
-  (`harness` is required) and sends it the input. If the input or the
+  (`agent` is required) and sends it the input. If the input or the
   configuration is invalid, nothing is created.
 * **Later inputs:** only `input` (and `mode`) are needed. You may repeat
   configuration fields, for example from a stateless client, but they must
   match the session or the request fails with `409 conflict`.
-* **One harness per session:** a session stays bound to the harness its
-  first input chose, because the conversation lives inside that harness.
-  Sending `"harness"` with a different value returns `409 conflict`; start a
-  new session to use another harness.
+* **One agent per session:** a session stays bound to the agent its
+  first input chose, because the conversation lives inside that agent.
+  Sending `"agent"` with a different value returns `409 conflict`; start a
+  new session to use another agent.
 * **Session ids:** a generated id is a random UUID. Your own ids may be 1–128
   letters, digits, `.`, `_` or `-`, starting with a letter or digit.
 * **Modes:**
-  * `default` (or omitted): blocks until the harness is done and returns the result.
+  * `default` (or omitted): blocks until the agent is done and returns the result.
   * `background`: returns `202` right away with a `running` result. Poll
     `GET /v1/sessions/{id}` (`status`, `last_result`) or watch `/events`.
-  * `stream`: responds with SSE of the session's events until the harness is
+  * `stream`: responds with SSE of the session's events until the agent is
     done with this input.
 
   Every response carries a `Location: /v1/sessions/{id}` header, so a stream
@@ -119,7 +113,7 @@ The result looks like this, and the session keeps the latest one as
   "session_id": "5f0c9d4e-…",
   "status": "completed",            // running | completed | failed | canceled
   "input": "Summarize this repo",
-  "output": "…",                    // the harness's final answer
+  "output": "…",                    // the agent's final answer
   "usage": { "input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500 },
   "error": "…",                     // on failed / canceled
   "started_at": "…", "ended_at": "…"
@@ -133,22 +127,90 @@ The result looks like this, and the session keeps the latest one as
 | `default` | *(none)* | *(none: read-only sandbox)* | *(none)* |
 | `plan` | `--permission-mode plan` | `--sandbox read-only` | `--mode plan` |
 | `accept_edits` | `--permission-mode acceptEdits` | `--full-auto` | `--mode accept-edits` |
+| `ask` | `--input-format stream-json --permission-prompt-tool stdio` | *(not supported)* | runs `agy acp` instead of print mode |
 | `bypass` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
 
 `bypass` is rejected unless the server was started with `-allow-bypass`.
+`ask` is described in [Permission approvals](#permission-approvals).
+
+### Permission approvals
+
+With `"permission_mode": "ask"`, every time the agent wants to use a tool
+that needs permission, openh pauses the agent and asks the API client:
+
+1. A `permission_request` event is published, and the request appears in the
+   session's `pending_permissions`:
+
+   ```json
+   {"type": "permission_request", "request_id": "2c1f…", "status": "pending",
+    "tool": "Bash", "text": "make deploy", "input": {"command": "make deploy"}}
+   ```
+
+2. The client answers it:
+
+   ```json
+   POST /v1/sessions/{id}/permission
+   { "request_id": "2c1f…", "decision": "allow" }          // or "deny"
+   { "request_id": "2c1f…", "decision": "deny", "message": "Not on Fridays." }
+   ```
+
+   `message` is optional and is shown to the agent when it is denied.
+
+3. A `permission_response` event records the decision (`status` is `allowed`
+   or `denied`) and the agent continues.
+
+If nobody answers before the input ends (cancel, `-input-timeout`, or the
+session is deleted), the request is denied. Use `mode: "background"` or
+`"stream"` for inputs in `ask` mode, so the client is free to answer while the
+input is running.
+
+| Agent | Supported | How |
+|---|---|---|
+| Claude Code | ✅ | The CLI's stream-json control protocol (`--permission-prompt-tool stdio`), the same one the Claude Agent SDK uses for `canUseTool` |
+| Antigravity | ✅ | The [Agent Client Protocol](https://agentclientprotocol.com): openh runs `agy acp` and answers its `session/request_permission` calls |
+| Codex | ❌ | `codex exec` never asks for approval |
+
+`GET /v1/agents` reports `capabilities.approvals` for each agent.
+
+> [!NOTE]
+> Rules configured in the CLI itself still apply first. For example, Claude
+> Code's `allow` rules or a `PermissionRequest` hook in `~/.claude/settings.json`
+> can answer a prompt before it reaches openh.
 
 ### Sessions
 
-`GET /v1/sessions/{id}` (and `GET /v1/sessions`) return:
+`GET /v1/sessions/{id}` returns:
 
 | Field | Description |
 |---|---|
 | `id` | Session id |
-| `harness`, `workdir`, `model`, `permission_mode` | As configured by the first input (`workdir` with symlinks resolved) |
+| `agent`, `workdir`, `model`, `permission_mode` | As configured by the first input (`workdir` with symlinks resolved) |
 | `mcp_servers` | Names of the session's MCP servers (configs are never returned) |
+| `env` | Names of the session's environment variables (values are never returned) |
 | `status` | `idle`, `running` or `closed` |
 | `last_result` | Result of the most recent input |
+| `pending_permissions` | Permission requests waiting for an answer (`permission_mode: "ask"`): `request_id`, `tool`, `title`, `input`, `created_at` |
 | `created_at`, `updated_at` | RFC 3339 timestamps |
+
+### Environment variables
+
+`env` on the first input sets environment variables for the session's
+agent process, on top of openh's own environment (same names are
+overridden). Use it, for example, to give each session its own credentials:
+
+```json
+POST /v1/sessions
+{ "agent": "claude", "env": { "ANTHROPIC_API_KEY": "sk-ant-…" }, "input": "…" }
+```
+
+* Names must be valid variable names; at most 64 per session.
+* Variables that would run code in the agent regardless of its
+  `permission_mode` are rejected: `LD_*`, `DYLD_*`, `NODE_OPTIONS`,
+  `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`.
+* Values are kept in memory only. `GET /v1/sessions/{id}` returns the names,
+  never the values, and they are not logged.
+* Agents can read their own environment, for example by running `env` with
+  shell access.
 
 ### MCP servers
 
@@ -158,7 +220,7 @@ the common `mcpServers` shape under the key `mcp_servers`:
 ```json
 POST /v1/sessions
 {
-  "harness": "claude",
+  "agent": "claude",
   "input": "Look up the deploy docs",
   "mcp_servers": {
     "docs":   { "url": "https://mcp.example.com/mcp", "headers": { "Authorization": "Bearer …" } },
@@ -174,18 +236,18 @@ POST /v1/sessions
   server was started with `-allow-mcp-stdio`.
 * `GET /v1/sessions/{id}` lists only the server names, never their config.
 
-| Harness | Supported | How openh passes the servers |
+| Agent | Supported | How openh passes the servers |
 |---|---|---|
 | Claude Code | ✅ | `--mcp-config <temp file>`, added to your existing MCP servers |
 | Codex | ✅ | `-c mcp_servers.<name>.*` overrides |
 | Antigravity | ❌ | `agy` only reads its global `~/.gemini/config/mcp_config.json`. Inputs that set `mcp_servers` for it are rejected. |
 
-`GET /v1/harnesses` reports `capabilities.mcp` for each harness.
+`GET /v1/agents` reports `capabilities.mcp` for each agent.
 
 ### Events
 
 `GET /v1/sessions/{id}/events` streams everything that happens in a session
-as Server-Sent Events. Every event has the same envelope, whichever harness
+as Server-Sent Events. Every event has the same envelope, whichever agent
 produced it:
 
 ```json
@@ -193,34 +255,35 @@ produced it:
   "seq": 12, "time": "…",
   "type": "text",
   "text": "…", "tool": "…", "status": "…", "error": "…", "usage": {…},
-  "raw": { …original harness JSON line… }
+  "raw": { …original agent JSON line… }
 }
 ```
 
 | `type` | Meaning |
 |---|---|
 | `status` | The session's status changed (see below) |
-| `text` | Assistant text (a full block or a delta, depending on the harness) |
-| `thinking` | Reasoning content, when the harness exposes it |
+| `text` | Assistant text (a full block or a delta, depending on the agent) |
+| `thinking` | Reasoning content, when the agent exposes it |
 | `tool_use` / `tool_result` | The agent started or finished a tool call |
-| `result` | The harness's final answer |
-| `error` | The harness reported an error |
+| `result` | The agent's final answer |
+| `error` | The agent reported an error |
+| `permission_request` / `permission_response` | The agent asked to use a tool, and the client's decision (see [Permission approvals](#permission-approvals)) |
 
 `status` events report every change in the session's status:
 
 | `status` | When | Other fields |
 |---|---|---|
 | `running` | The session accepted an input | `text` holds the input |
-| `completed` | The harness finished the input successfully | `text` holds the output; `usage` |
-| `failed` | The harness errored or timed out | `error` holds the reason |
+| `completed` | The agent finished the input successfully | `text` holds the output; `usage` |
+| `failed` | The agent errored or timed out | `error` holds the reason |
 | `canceled` | The input was canceled | `error` |
 | `idle` | The session accepts a new input | |
 | `closed` | The session was deleted or expired. This is the last event; streams end after it | |
 
-Sending one input produces: `status: running` → harness events →
+Sending one input produces: `status: running` → agent events →
 `status: completed` → `status: idle`.
 
-`raw` always holds the untouched harness event, so harness-specific details
+`raw` always holds the untouched agent event, so agent-specific details
 are never lost.
 
 ## Server flags
@@ -233,12 +296,12 @@ are never lost.
 | `-allow-mcp-stdio` | `false` | Allow sessions to configure stdio MCP servers |
 | `-max-sessions` | `100` | Maximum number of live sessions |
 | `-idle-ttl` | `24h` | Close sessions idle for longer than this |
-| `-input-timeout` | `30m` | Maximum time a harness may spend on one input |
+| `-input-timeout` | `30m` | Maximum time an agent may spend on one input |
 | `-rate-limit` | `20` | Requests per second per client IP |
 | `-tls-cert`, `-tls-key` | | Serve HTTPS |
-| `-claude-bin`, `-codex-bin`, `-agy-bin` | PATH | Override harness binaries |
+| `-claude-bin`, `-codex-bin`, `-agy-bin` | PATH | Override agent binaries |
 
-The harness CLIs must already be installed and logged in for the user that
+The agent CLIs must already be installed and logged in for the user that
 runs openh. openh passes its environment through to them.
 
 ## Security model
@@ -256,7 +319,7 @@ run it where everyone who can reach it is trusted.
   No CORS headers are sent, so pages cannot read responses either.
 * **Not protected:** other local users and processes on the machine, and
   anyone who can reach a non-loopback address.
-* **No shell:** harnesses are started with `execve` from a fixed set of
+* **No shell:** agents are started with `execve` from a fixed set of
   binaries. Inputs go to the CLI on stdin, after `--`, or bound to
   `--print=`, so an input can never be read as a flag. Model and session IDs
   are checked against an allow-list of characters.
@@ -279,24 +342,16 @@ run it where everyone who can reach it is trusted.
 
 ```
 cmd/openh/            server entrypoint and flags
-internal/harness/     Harness interface, subprocess runner, adapters
-                      (claude.go, codex.go, antigravity.go)
+internal/harness/     agent adapter interface, subprocess runner, adapters
+                      (claude.go, codex.go, antigravity.go, acp.go)
 internal/session/     session manager, inputs and results, event log, pub/sub
-internal/server/      HTTP handlers, SSE, auth, rate limiting
+internal/server/      HTTP handlers, SSE, request checks, rate limiting
 ```
-
-### Adding a harness
-
-Implement `harness.Harness`: build the CLI arguments and write a
-`lineParser` that converts its JSONL output into `harness.Event`s. Then register
-it in `cmd/openh/main.go`. Parser tests with captured output go in
-`internal/harness/harness_test.go`.
 
 ## Roadmap
 
 * Persist sessions across restarts (only native session IDs need to survive)
-* More harnesses (Cursor agent, Aider, OpenCode, Amp, ...)
-* Interactive permission approvals via the API
+* More agents (Cursor agent, Aider, OpenCode, Amp, ...)
 * Multi-user auth (OIDC) with per-user session ownership
 
 ## License

@@ -29,6 +29,9 @@ const (
 	// PermissionBypass auto-approves everything. Dangerous; must be enabled
 	// explicitly on the server.
 	PermissionBypass PermissionMode = "bypass"
+	// PermissionAsk forwards every permission prompt to the API client, which
+	// approves or denies it. Requires Capabilities.Approvals.
+	PermissionAsk PermissionMode = "ask"
 )
 
 // ParsePermissionMode validates a user-supplied permission mode.
@@ -36,10 +39,10 @@ func ParsePermissionMode(s string) (PermissionMode, error) {
 	switch PermissionMode(s) {
 	case "":
 		return PermissionDefault, nil
-	case PermissionDefault, PermissionPlan, PermissionAcceptEdits, PermissionBypass:
+	case PermissionDefault, PermissionPlan, PermissionAcceptEdits, PermissionBypass, PermissionAsk:
 		return PermissionMode(s), nil
 	}
-	return "", fmt.Errorf("invalid permission_mode %q (want default, plan, accept_edits or bypass)", s)
+	return "", fmt.Errorf("invalid permission_mode %q (want default, plan, accept_edits, ask or bypass)", s)
 }
 
 // EventType enumerates normalized event kinds emitted while a harness handles an input.
@@ -83,12 +86,37 @@ type Request struct {
 	PermissionMode  PermissionMode
 	NativeSessionID string               // empty on the first input
 	MCPServers      map[string]MCPServer // validated; nil when none
+	Env             map[string]string    // validated; added to the process environment
+
+	// Approve is called when PermissionMode is PermissionAsk and the harness
+	// asks for permission to use a tool. It blocks until the client decides
+	// or ctx ends (which must be treated as a denial).
+	Approve func(ctx context.Context, req PermissionRequest) PermissionDecision
 }
+
+// PermissionRequest is a harness asking whether it may use a tool.
+type PermissionRequest struct {
+	Tool  string          // tool name, e.g. "Bash" or "run_command"
+	Title string          // short human readable summary, when available
+	Input json.RawMessage // the tool's arguments
+}
+
+// PermissionDecision is the client's answer to a PermissionRequest.
+type PermissionDecision struct {
+	Allow   bool
+	Message string // optional reason, shown to the agent on denial
+}
+
+// deny is the decision used when nobody answered.
+func deny(msg string) PermissionDecision { return PermissionDecision{Message: msg} }
 
 // Capabilities describes optional features a harness supports.
 type Capabilities struct {
 	// MCP reports whether per-session MCP servers can be configured.
 	MCP bool `json:"mcp"`
+	// Approvals reports whether permission_mode "ask" is supported, i.e.
+	// permission prompts can be answered through the API.
+	Approvals bool `json:"approvals"`
 }
 
 // Result summarizes how a harness handled one input.
@@ -114,7 +142,7 @@ type Harness interface {
 }
 
 // ErrNotFound is returned when a harness name is not registered.
-var ErrNotFound = errors.New("harness not found")
+var ErrNotFound = errors.New("agent not found")
 
 // Compile-time interface checks.
 var (

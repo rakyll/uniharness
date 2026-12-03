@@ -2,11 +2,11 @@
 # demo.sh: a guided tour of the openh API.
 #
 # By default it installs openh (go install), starts it on a random local port with a
-# throwaway workdir root, runs every feature against a real harness, and
+# throwaway workdir root, runs every feature against a real agent, and
 # shuts it down again.
 #
-#   scripts/demo.sh                    # pick the first installed harness
-#   HARNESS=claude scripts/demo.sh     # or choose one: claude | codex | antigravity
+#   scripts/demo.sh                    # pick the first installed agent
+#   AGENT=claude scripts/demo.sh     # or choose one: claude | codex | antigravity
 #   BASE=http://127.0.0.1:7777 scripts/demo.sh   # use a running server
 #
 # Requires: go (unless BASE is set), curl, python3.
@@ -79,24 +79,24 @@ show "curl -H 'Host: evil.example' $BASE/v1/sessions"
 curl -sS -H 'Host: evil.example' -w 'HTTP %{http_code}\n' "$BASE/v1/sessions"
 note "POSTs must be JSON, which web pages cannot send cross-site:"
 show "curl -H 'Content-Type: text/plain' -d '{...}' $BASE/v1/sessions"
-curl -sS -H 'Content-Type: text/plain' -d '{"harness":"x","input":"hi"}' -w 'HTTP %{http_code}\n' "$BASE/v1/sessions"
+curl -sS -H 'Content-Type: text/plain' -d '{"agent":"x","input":"hi"}' -w 'HTTP %{http_code}\n' "$BASE/v1/sessions"
 
-# ---- 2. harnesses ------------------------------------------------------------------
-step "3. List harnesses, whether each is installed, and their capabilities"
-api GET /v1/harnesses
+# ---- 2. agents ------------------------------------------------------------------
+step "3. List agents, whether each is installed, and their capabilities"
+api GET /v1/agents
 
-if [ -z "${HARNESS:-}" ]; then
-	HARNESS=$(curl -sS "$BASE/v1/harnesses" | python3 -c '
+if [ -z "${AGENT:-}" ]; then
+	AGENT=$(curl -sS "$BASE/v1/agents" | python3 -c '
 import sys, json
-hs = [h["name"] for h in json.load(sys.stdin)["harnesses"] if h["available"]]
-print(hs[0] if hs else "")')
+names = [h["name"] for h in json.load(sys.stdin)["agents"] if h["available"]]
+print(names[0] if names else "")')
 fi
-[ -n "$HARNESS" ] || { echo "no harness installed (claude, codex or agy)"; exit 1; }
-note "Using harness: $HARNESS"
+[ -n "$AGENT" ] || { echo "no agent installed (claude, codex or agy)"; exit 1; }
+note "Using agent: $AGENT"
 
 # ---- 3. sessions -------------------------------------------------------------------
 step "4. The first input creates the session (no id given, so openh generates a UUID)"
-OUT=$(api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"permission_mode\":\"plan\",\"input\":\"Remember the number 42. Reply with just OK.\"}")
+OUT=$(api POST /v1/sessions "{\"agent\":\"$AGENT\",\"permission_mode\":\"plan\",\"input\":\"Remember the number 42. Reply with just OK.\"}")
 echo "$OUT"
 SID=$(echo "$OUT" | sed '$d' | json session_id)
 
@@ -104,7 +104,7 @@ step "5. The session now exists"
 api GET "/v1/sessions/$SID"
 
 step "6. Follow-up input in stream mode: only the session id is needed"
-note "The session resumes the same harness conversation, so it remembers 42."
+note "The session resumes the same agent conversation, so it remembers 42."
 show "curl -N -X POST /v1/sessions/$SID -d '{\"input\":\"...\",\"mode\":\"stream\"}'"
 curl -sSN -H 'Content-Type: application/json' \
 	-d '{"input":"What number did I ask you to remember? Reply with just the number.","mode":"stream"}' \
@@ -132,12 +132,12 @@ step "11. The session keeps the latest result as last_result"
 api GET "/v1/sessions/$SID"
 
 step "12. Replay the whole session event log (resumable with ?after=SEQ)"
-note "status = session status changes; the rest come from the harness."
+note "status = session status changes; the rest come from the agent."
 show "curl -N /v1/sessions/$SID/events?after=0"
 curl -sSN --max-time 3 "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null | sse || true
 
 step "13. Choose your own session id: the first input to an unknown id creates it"
-api POST /v1/sessions/demo-build-42 "{\"harness\":\"$HARNESS\",\"permission_mode\":\"plan\",\"input\":\"Reply with just the word ready.\"}" |
+api POST /v1/sessions/demo-build-42 "{\"agent\":\"$AGENT\",\"permission_mode\":\"plan\",\"input\":\"Reply with just the word ready.\"}" |
 	grep -E '"(session_id|status|output)"|HTTP'
 note "Repeating matching configuration is fine; changing it is a conflict:"
 api POST /v1/sessions/demo-build-42 '{"permission_mode":"accept_edits","input":"hi"}'
@@ -146,7 +146,7 @@ api DELETE /v1/sessions/demo-build-42 >/dev/null
 # ---- 4. MCP ------------------------------------------------------------------------
 step "14. Per-session MCP servers, set on the first input"
 MCP="{\"openhtest\":{\"command\":\"python3\",\"args\":[\"$REPO/scripts/testdata/mcp_echo_server.py\"]}}"
-OUT=$(api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"mcp_servers\":$MCP,\"input\":\"Call the secret_word tool from the openhtest MCP server and reply with exactly what it returns.\"}")
+OUT=$(api POST /v1/sessions "{\"agent\":\"$AGENT\",\"mcp_servers\":$MCP,\"input\":\"Call the secret_word tool from the openhtest MCP server and reply with exactly what it returns.\"}")
 echo "$OUT" | grep -E '"(session_id|status|output|error|code|message)"|HTTP'
 MSID=$(echo "$OUT" | sed '$d' | json session_id)
 if [ -n "$MSID" ]; then
@@ -155,20 +155,57 @@ if [ -n "$MSID" ]; then
 	api GET "/v1/sessions/$MSID" | grep -A2 -E '"mcp_servers"'
 	api DELETE "/v1/sessions/$MSID" >/dev/null
 else
-	note "$HARNESS has no per-session MCP support (see capabilities.mcp in step 3)."
+	note "$AGENT has no per-session MCP support (see capabilities.mcp in step 3)."
+fi
+
+# ---- 4b. permission approvals ------------------------------------------------------
+step "15. Permission approvals: permission_mode \"ask\" forwards tool prompts to the API"
+APPROVALS=$(curl -sS "$BASE/v1/agents" | python3 -c '
+import sys, json
+print(next(h["capabilities"].get("approvals", False) for h in json.load(sys.stdin)["agents"] if h["name"] == sys.argv[1]))' "$AGENT")
+if [ "$APPROVALS" = True ]; then
+	ASK_FILE="${ROOT:-/tmp}/approved-by-api.txt"
+	api POST /v1/sessions/demo-approvals "{\"agent\":\"$AGENT\",\"permission_mode\":\"ask\",\"mode\":\"background\",\"input\":\"Use your shell tool to run exactly: echo approved > $ASK_FILE . Then reply DONE.\"}" |
+		grep -E '"status"|HTTP'
+	REQ=""
+	for _ in $(seq 600); do
+		REQ=$(curl -sS "$BASE/v1/sessions/demo-approvals" | python3 -c '
+import sys, json
+d = json.load(sys.stdin); print((d.get("pending_permissions") or [{}])[0].get("request_id", "") if d["status"] == "running" else "-")')
+		[ -n "$REQ" ] && break
+		sleep 0.5
+	done
+	if [ "$REQ" != "-" ] && [ -n "$REQ" ]; then
+		note "The agent is paused, waiting for an answer:"
+		api GET /v1/sessions/demo-approvals | grep -A8 '"pending_permissions"'
+		api POST /v1/sessions/demo-approvals/permission "{\"request_id\":\"$REQ\",\"decision\":\"allow\"}"
+		for _ in $(seq 600); do
+			[ "$(curl -sS "$BASE/v1/sessions/demo-approvals" | json status)" = idle ] && break
+			sleep 0.5
+		done
+		api GET /v1/sessions/demo-approvals | grep -E '"(status|output)"'
+		note "File written by the approved command: $(cat "$ASK_FILE" 2>/dev/null || echo '(none)')"
+		show "curl -N /v1/sessions/demo-approvals/events   # permission events"
+		curl -sSN --max-time 2 "$BASE/v1/sessions/demo-approvals/events" 2>/dev/null | sse | grep -E 'permission|status' || true
+	else
+		note "No permission prompt reached openh (the CLI's own rules or hooks may have answered it)."
+	fi
+	api DELETE /v1/sessions/demo-approvals >/dev/null
+else
+	note "$AGENT does not support permission approvals (see capabilities.approvals in step 3)."
 fi
 
 # ---- 5. validation -----------------------------------------------------------------
-step "15. Input validation: invalid first inputs create nothing"
+step "16. Input validation: invalid first inputs create nothing"
 api POST /v1/sessions '{"input":"hi"}'
-api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"workdir\":\"/etc\",\"input\":\"hi\"}"
-api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"permission_mode\":\"bypass\",\"input\":\"hi\"}"
-api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"model\":\"--dangerously-skip-permissions\",\"input\":\"hi\"}"
+api POST /v1/sessions "{\"agent\":\"$AGENT\",\"workdir\":\"/etc\",\"input\":\"hi\"}"
+api POST /v1/sessions "{\"agent\":\"$AGENT\",\"permission_mode\":\"bypass\",\"input\":\"hi\"}"
+api POST /v1/sessions "{\"agent\":\"$AGENT\",\"model\":\"--dangerously-skip-permissions\",\"input\":\"hi\"}"
 api POST "/v1/sessions/$SID" '{"input":"hi","mode":"wait"}'
 api PUT /v1/sessions
 
 # ---- 6. teardown -------------------------------------------------------------------
-step "16. Delete the session: watchers get status closed"
+step "17. Delete the session: watchers get status closed"
 show "curl -N /v1/sessions/$SID/events?after=<latest>  (in the background)"
 LAST=$(curl -sSN --max-time 2 "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null |
 	sed -n 's/^id: //p' | tail -1 || true)

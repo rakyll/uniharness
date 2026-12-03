@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -64,9 +65,13 @@ func TestNoAuthAndHeaders(t *testing.T) {
 		t.Fatalf("healthz = %d", r.StatusCode)
 	}
 	// No credentials are needed.
-	r, _ := do(t, ts, "GET", "/v1/sessions", "")
+	r, _ := do(t, ts, "GET", "/v1/agents", "")
 	if r.StatusCode != 200 {
 		t.Fatalf("no auth = %d", r.StatusCode)
+	}
+	// There is no endpoint that lists sessions.
+	if r, _ := do(t, ts, "GET", "/v1/sessions", ""); r.StatusCode != 405 {
+		t.Fatalf("GET /v1/sessions = %d, want 405", r.StatusCode)
 	}
 	if r.Header.Get("X-Content-Type-Options") != "nosniff" || r.Header.Get("Cache-Control") != "no-store" {
 		t.Fatal("missing security headers")
@@ -98,17 +103,17 @@ func TestLocalOnly(t *testing.T) {
 	}
 	// DNS rebinding: the attacker's domain name shows up in Host.
 	for _, host := range []string{"evil.example", "localhost.evil.example", "evil.example:7777"} {
-		if code := send("GET", "/v1/sessions", host, "", ""); code != 403 {
+		if code := send("GET", "/v1/agents", host, "", ""); code != 403 {
 			t.Errorf("Host %q = %d, want 403", host, code)
 		}
 	}
 	for _, host := range []string{"localhost:7777", "LOCALHOST", "127.0.0.1:7777", "[::1]:7777", "10.1.2.3"} {
-		if code := send("GET", "/v1/sessions", host, "", ""); code != 200 {
+		if code := send("GET", "/v1/agents", host, "", ""); code != 200 {
 			t.Errorf("Host %q = %d, want 200", host, code)
 		}
 	}
 	// Cross-site form posts (no JSON content type) cannot start or cancel work.
-	body := `{"harness":"echo","input":"hi"}`
+	body := `{"agent":"echo","input":"hi"}`
 	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"} {
 		if code := send("POST", "/v1/sessions", "", ct, body); code != 415 {
 			t.Errorf("Content-Type %q = %d, want 415", ct, code)
@@ -126,7 +131,7 @@ func TestSessionFlow(t *testing.T) {
 	ts := newTestServer(t)
 
 	// The first input creates the session; without an id, a UUID is generated.
-	r, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","input":"hello"}`)
+	r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","input":"hello"}`)
 	if r.StatusCode != 200 || m["status"] != "completed" || m["output"] != "hello" {
 		t.Fatalf("first input = %d %v", r.StatusCode, m)
 	}
@@ -145,7 +150,7 @@ func TestSessionFlow(t *testing.T) {
 		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
 	}
 	// ...may repeat matching configuration...
-	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"harness":"echo","permission_mode":"default","input":"same"}`); r.StatusCode != 200 {
+	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"agent":"echo","permission_mode":"default","input":"same"}`); r.StatusCode != 200 {
 		t.Fatalf("matching config = %d %v", r.StatusCode, m)
 	}
 	// ...but must not change it.
@@ -172,22 +177,21 @@ func TestSessionFlow(t *testing.T) {
 	}
 
 	// Invalid first inputs create nothing.
-	_, before := do(t, ts, "GET", "/v1/sessions", "")
-	for _, body := range []string{
+	for i, body := range []string{
 		`{"input":"no harness"}`,
-		`{"harness":"echo","input":"   "}`,
-		`{"harness":"echo","workdir":"/etc","input":"x"}`,
-		`{"harness":"echo","bogus":1,"input":"x"}`,
-		`{"harness":"echo","mcp_servers":{"x":{"url":"https://x.example/mcp"}},"input":"x"}`, // echo has no MCP
-		`{"harness":"echo","input":"x","mode":"wait"}`,
+		`{"agent":"echo","input":"   "}`,
+		`{"agent":"echo","workdir":"/etc","input":"x"}`,
+		`{"agent":"echo","bogus":1,"input":"x"}`,
+		`{"agent":"echo","mcp_servers":{"x":{"url":"https://x.example/mcp"}},"input":"x"}`, // echo has no MCP
+		`{"agent":"echo","input":"x","mode":"wait"}`,
 	} {
-		if r, m := do(t, ts, "POST", "/v1/sessions", body); r.StatusCode != 400 {
+		path := fmt.Sprintf("/v1/sessions/invalid-%d", i)
+		if r, m := do(t, ts, "POST", path, body); r.StatusCode != 400 {
 			t.Errorf("%s = %d %v, want 400", body, r.StatusCode, m)
 		}
-	}
-	_, after := do(t, ts, "GET", "/v1/sessions", "")
-	if len(after["sessions"].([]any)) != len(before["sessions"].([]any)) {
-		t.Fatal("invalid first input created a session")
+		if r, _ := do(t, ts, "GET", path, ""); r.StatusCode != 404 {
+			t.Errorf("%s created a session", body)
+		}
 	}
 
 	if r, _ = do(t, ts, "DELETE", "/v1/sessions/"+id, ""); r.StatusCode != 204 {
@@ -203,7 +207,7 @@ func TestStreamInput(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// Streaming the first input of a new session; its id comes back in Location.
-	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/sessions", strings.NewReader(`{"harness":"echo","input":"hi","mode":"stream"}`))
+	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/sessions", strings.NewReader(`{"agent":"echo","input":"hi","mode":"stream"}`))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -253,36 +257,137 @@ func TestLimiter(t *testing.T) {
 func TestClientSessionID(t *testing.T) {
 	ts := newTestServer(t)
 	// The first input to an unknown id creates the session with that id.
-	r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"harness":"echo","input":"hi"}`)
+	r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"agent":"echo","input":"hi"}`)
 	if r.StatusCode != 200 || m["session_id"] != "build-42" || r.Header.Get("Location") != "/v1/sessions/build-42" {
 		t.Fatalf("first input with id = %d %v", r.StatusCode, m)
 	}
 	if r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"input":"again"}`); r.StatusCode != 200 || m["session_id"] != "build-42" {
 		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
 	}
-	if r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"harness":"claude","input":"x"}`); r.StatusCode != 409 ||
-		m["error"].(map[string]any)["message"] != `session "build-42" uses harness "echo" and cannot switch to "claude"; start a new session instead` {
-		t.Fatalf("switching harness = %d %v, want 409", r.StatusCode, m)
+	if r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"agent":"claude","input":"x"}`); r.StatusCode != 409 ||
+		m["error"].(map[string]any)["message"] != `session "build-42" uses agent "echo" and cannot switch to "claude"; start a new session instead` {
+		t.Fatalf("switching agent = %d %v, want 409", r.StatusCode, m)
 	}
 	// The session is untouched and still answers with its original harness.
-	if _, m := do(t, ts, "GET", "/v1/sessions/build-42", ""); m["harness"] != "echo" {
-		t.Fatalf("harness changed: %v", m)
+	if _, m := do(t, ts, "GET", "/v1/sessions/build-42", ""); m["agent"] != "echo" {
+		t.Fatalf("agent changed: %v", m)
 	}
 	if r, m := do(t, ts, "POST", "/v1/sessions/unknown", `{"input":"x"}`); r.StatusCode != 400 {
 		t.Fatalf("unknown id without harness = %d %v, want 400", r.StatusCode, m)
 	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions/..bad", `{"harness":"echo","input":"x"}`); r.StatusCode != 400 {
+	if r, _ := do(t, ts, "POST", "/v1/sessions/..bad", `{"agent":"echo","input":"x"}`); r.StatusCode != 400 {
 		t.Fatalf("invalid id = %d", r.StatusCode)
 	}
 }
 
 func TestBackgroundMode(t *testing.T) {
 	ts := newTestServer(t)
-	r, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","input":"bg","mode":"background"}`)
+	r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","input":"bg","mode":"background"}`)
 	if r.StatusCode != 202 || m["status"] != "running" || m["session_id"] == "" {
 		t.Fatalf("background = %d %v", r.StatusCode, m)
 	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","input":"x","mode":"async"}`); r.StatusCode != 400 {
+	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","input":"x","mode":"async"}`); r.StatusCode != 400 {
 		t.Fatalf("old async mode = %d, want 400", r.StatusCode)
+	}
+}
+
+type askingHarness struct{}
+
+func (askingHarness) Name() string            { return "asker" }
+func (askingHarness) DisplayName() string     { return "Asker" }
+func (askingHarness) Binary() (string, error) { return "/bin/true", nil }
+func (askingHarness) Capabilities() harness.Capabilities {
+	return harness.Capabilities{Approvals: true}
+}
+func (askingHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	d := req.Approve(ctx, harness.PermissionRequest{Tool: "Bash", Title: "make deploy", Input: json.RawMessage(`{"command":"make deploy"}`)})
+	if d.Allow {
+		return harness.Result{Text: "deployed"}, nil
+	}
+	return harness.Result{Text: "skipped: " + d.Message}, nil
+}
+
+func TestPermissionAPI(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr, err := session.NewManager(session.Config{AllowedRoots: []string{t.TempDir()}, Logger: log},
+		harness.NewRegistry(askingHarness{}, echoHarness{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := New(mgr, Config{Logger: log})
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() { ts.Close(); mgr.Shutdown() })
+
+	if r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","permission_mode":"ask","input":"x"}`); r.StatusCode != 400 {
+		t.Fatalf("ask on harness without approvals = %d %v", r.StatusCode, m)
+	}
+	if _, m := do(t, ts, "GET", "/v1/agents", ""); !strings.Contains(fmt.Sprint(m), "approvals:true") {
+		t.Fatalf("agents = %v", m)
+	}
+
+	r, m := do(t, ts, "POST", "/v1/sessions/deploy", `{"agent":"asker","permission_mode":"ask","input":"deploy it","mode":"background"}`)
+	if r.StatusCode != 202 {
+		t.Fatalf("background input = %d %v", r.StatusCode, m)
+	}
+	var pending map[string]any
+	for i := 0; i < 500 && pending == nil; i++ {
+		_, m = do(t, ts, "GET", "/v1/sessions/deploy", "")
+		if pp, _ := m["pending_permissions"].([]any); len(pp) == 1 {
+			pending = pp[0].(map[string]any)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pending == nil || pending["tool"] != "Bash" || pending["title"] != "make deploy" {
+		t.Fatalf("pending = %v", pending)
+	}
+	id := pending["request_id"].(string)
+
+	for _, bad := range []string{
+		`{"request_id":"` + id + `","decision":"maybe"}`,
+		`{"decision":"allow"}`,
+	} {
+		if r, _ := do(t, ts, "POST", "/v1/sessions/deploy/permission", bad); r.StatusCode != 400 {
+			t.Errorf("%s = %d, want 400", bad, r.StatusCode)
+		}
+	}
+	if r, _ := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"request_id":"nope","decision":"allow"}`); r.StatusCode != 404 {
+		t.Fatalf("unknown request = %d", r.StatusCode)
+	}
+	if r, m := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"request_id":"`+id+`","decision":"allow"}`); r.StatusCode != 200 || m["decision"] != "allow" {
+		t.Fatalf("answer = %d %v", r.StatusCode, m)
+	}
+	for i := 0; i < 500; i++ {
+		_, m = do(t, ts, "GET", "/v1/sessions/deploy", "")
+		if m["status"] == "idle" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if lr, _ := m["last_result"].(map[string]any); lr == nil || lr["output"] != "deployed" {
+		t.Fatalf("session = %v", m)
+	}
+}
+
+func TestSessionEnvAPI(t *testing.T) {
+	ts := newTestServer(t)
+	r, m := do(t, ts, "POST", "/v1/sessions/withenv", `{"agent":"echo","env":{"OPENAI_API_KEY":"sk-very-secret","REGION":"us"},"input":"hi"}`)
+	if r.StatusCode != 200 {
+		t.Fatalf("first input with env = %d %v", r.StatusCode, m)
+	}
+	req, _ := http.NewRequest("GET", ts.URL+"/v1/sessions/withenv", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), "sk-very-secret") {
+		t.Fatalf("env value leaked in session: %s", body)
+	}
+	if !strings.Contains(string(body), `"OPENAI_API_KEY"`) {
+		t.Fatalf("env names missing: %s", body)
+	}
+	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","env":{"LD_PRELOAD":"/x.so"},"input":"hi"}`); r.StatusCode != 400 {
+		t.Fatalf("blocked env = %d", r.StatusCode)
 	}
 }
