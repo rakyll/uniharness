@@ -10,6 +10,10 @@ const EVENT_TYPES = [
   "result", "error", "permission_request", "permission_response",
 ];
 const STORAGE_KEY = "openh.sessions.v2";
+// Per-tab state in sessionStorage, so a reload can resume where it left off.
+const CURRENT_KEY = "openh.current";
+const VIEW_PREFIX = "openh.view.";
+const VIEW_MAX_EVENTS = 2000;
 
 const state = {
   id: null,          // open session id, or null for a new chat
@@ -20,6 +24,7 @@ const state = {
   agentMsg: null,    // agent message being streamed
   thinking: null,    // thinking block being streamed
   permissions: new Map(), // permission id -> card
+  seen: [],          // events rendered for the open session (without raw)
 };
 
 // ---- helpers -------------------------------------------------------------
@@ -148,6 +153,7 @@ function newChat() {
   closeStream();
   state.id = null;
   state.status = null;
+  sessionStorage.removeItem(CURRENT_KEY);
   showLoading(false);
   $("main").classList.add("fresh");
   $("topbar").hidden = true;
@@ -161,7 +167,10 @@ function newChat() {
   $("input").focus();
 }
 
-async function openSession(id) {
+// openSession shows a session. With resume, events this tab already rendered
+// are restored from sessionStorage and the stream continues after the last
+// seq; otherwise the whole event log is replayed.
+async function openSession(id, resume = false) {
   let info;
   try {
     info = await api("GET", sessionPath(id));
@@ -176,7 +185,9 @@ async function openSession(id) {
   state.agentMsg = null;
   state.thinking = null;
   state.permissions.clear();
+  state.seen = [];
   rememberSession({ id, agent: info.agent });
+  sessionStorage.setItem(CURRENT_KEY, id);
 
   $("main").classList.remove("fresh");
   $("welcome").hidden = true;
@@ -190,21 +201,79 @@ async function openSession(id) {
   setStatus(info.status);
   $("input").focus();
 
-  const es = new EventSource(`${sessionPath(id)}/events?after=0`);
+  if (resume) {
+    for (const event of loadView(id)) accept(event);
+  }
+
+  const es = new EventSource(`${sessionPath(id)}/events?after=${state.lastSeq}`);
   for (const type of EVENT_TYPES) {
     es.addEventListener(type, (e) => {
       if (state.es !== es) return;
       let event;
       try { event = JSON.parse(e.data); } catch (_) { return; }
-      // EventSource reconnects replay from the start; skip what we have.
-      if (typeof event.seq === "number") {
-        if (event.seq <= state.lastSeq) return;
-        state.lastSeq = event.seq;
-      }
-      render(event);
+      accept(event);
     });
   }
   state.es = es;
+}
+
+// accept renders an event once. EventSource reconnects replay from the
+// original position, so events at or below the last seq are skipped.
+function accept(event) {
+  if (typeof event.seq === "number") {
+    if (event.seq <= state.lastSeq) return;
+    state.lastSeq = event.seq;
+  }
+  const { raw, ...compact } = event; // raw agent output is not displayed
+  state.seen.push(compact);
+  saveViewSoon();
+  render(compact);
+}
+
+// ---- per-tab view cache (sessionStorage) ------------------------------------
+
+let saveTimer = null;
+function saveViewSoon() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    if (!state.id) return;
+    try {
+      sessionStorage.setItem(VIEW_PREFIX + state.id,
+        JSON.stringify({ events: state.seen.slice(-VIEW_MAX_EVENTS) }));
+    } catch (_) {
+      sessionStorage.removeItem(VIEW_PREFIX + state.id); // over quota: replay next time
+    }
+  }, 300);
+}
+
+function loadView(id) {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(VIEW_PREFIX + id) || "null");
+    if (v && Array.isArray(v.events)) return v.events.filter((e) => e && typeof e.seq === "number");
+  } catch (_) { /* corrupt: replay from the start */ }
+  return [];
+}
+
+function dropView(id) {
+  sessionStorage.removeItem(VIEW_PREFIX + id);
+  if (sessionStorage.getItem(CURRENT_KEY) === id) sessionStorage.removeItem(CURRENT_KEY);
+}
+
+// resumeOnLoad reopens the session this tab had open if its input is still
+// running, continuing from the last event the tab saw.
+async function resumeOnLoad(id) {
+  if (!id) return;
+  try {
+    const info = await api("GET", sessionPath(id));
+    if (info.status === "running") {
+      await openSession(id, true);
+      return;
+    }
+  } catch (err) {
+    if (err.status === 404) forgetSession(id);
+  }
+  dropView(id); // finished (or gone): start fresh next time
 }
 
 function closeStream() {
@@ -315,6 +384,7 @@ async function deleteSession() {
     }
   }
   forgetSession(id);
+  dropView(id);
   newChat();
 }
 
@@ -517,7 +587,9 @@ document.addEventListener("DOMContentLoaded", () => {
       (ev.inputType === "insertText" && ev.data === "\n");
     if (lineBreak && performance.now() - sendingAt < 1000) ev.preventDefault();
   });
+  // Read before newChat(), which clears it.
+  const resumeId = sessionStorage.getItem(CURRENT_KEY);
   renderSessions();
-  loadAgents();
   newChat();
+  loadAgents().then(() => resumeOnLoad(resumeId));
 });
