@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +34,9 @@ func TestClaudeParser(t *testing.T) {
 	want := []EventType{EventSession, EventThinking, EventText, EventToolUse, EventToolDone, EventResult}
 	if got := types(evs); !slices.Equal(got, want) {
 		t.Fatalf("events = %v, want %v", got, want)
+	}
+	if e := evs[3]; e.Tool != "Bash" || e.Text != "ls" {
+		t.Errorf("tool_use = %q %q, want Bash ls", e.Tool, e.Text)
 	}
 	r := p.result()
 	if r.NativeSessionID != "abc-123" || r.Text != "Done." || r.IsError || r.Usage.TotalTokens != 15 || r.Usage.CachedTokens != 3 {
@@ -138,5 +142,37 @@ func TestParsePermissionMode(t *testing.T) {
 func TestDefaultPermissionModeRemoved(t *testing.T) {
 	if _, err := ParsePermissionMode("default"); err == nil {
 		t.Fatal(`"default" must no longer be a valid permission_mode`)
+	}
+}
+
+func TestAgyToolStep(t *testing.T) {
+	p := &agyParser{}
+	evs := feed(p, `
+{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status","Cwd":"/w"}}}}
+{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command"}}
+`)
+	want := []EventType{EventSession, EventToolUse, EventToolDone}
+	if got := types(evs); !slices.Equal(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+	if e := evs[1]; e.Tool != "run_command" || e.Text != "git status" {
+		t.Errorf("tool_use = %q %q", e.Tool, e.Text)
+	}
+	if e := evs[2]; e.Tool != "run_command" {
+		t.Errorf("tool_result tool = %q", e.Tool)
+	}
+}
+
+func TestToolSummary(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"command":"ls -la","description":"list"}`: "ls -la",
+		`{"file_path":"/a/b.go"}`:                   "/a/b.go",
+		`{"command":["bash","-lc","ls"]}`:           "bash -lc ls",
+		`{"other":1}`:                               "",
+		`not json`:                                  "",
+	} {
+		if got := toolSummary(json.RawMessage(in)); got != want {
+			t.Errorf("toolSummary(%s) = %q, want %q", in, got, want)
+		}
 	}
 }

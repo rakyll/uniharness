@@ -239,7 +239,11 @@ func (p *acpParser) handleUpdate(params, raw json.RawMessage) []Event {
 			return []Event{{Type: EventThinking, Text: up.Content.Text, Raw: raw}}
 		}
 	case "tool_call":
-		return []Event{{Type: EventToolUse, Tool: up.tool(), Text: up.Title, Raw: raw}}
+		text := toolSummary(up.RawInput)
+		if text == "" {
+			text = up.Title
+		}
+		return []Event{{Type: EventToolUse, Tool: up.tool(), Text: text, Raw: raw}}
 	case "tool_call_update":
 		if up.Status == "completed" || up.Status == "failed" {
 			return []Event{{Type: EventToolDone, Tool: up.tool(), Raw: raw}}

@@ -430,7 +430,7 @@ Every event has the same envelope:
 | `status` | `status`, `text`, `error`, `usage` | The session's status changed (below) |
 | `text` | `text` | Assistant text: a full block or a delta, depending on the agent |
 | `thinking` | `text` | Reasoning content, when the agent exposes it |
-| `tool_use` | `tool`, `text` | The agent started a tool call |
+| `tool_use` | `tool`, `text` | The agent started a tool call; `text` summarizes it (the command, file path, URL, …) |
 | `tool_result` | `tool` | A tool call finished |
 | `result` | `text`, `usage` | The agent's final answer for the input |
 | `error` | `text` | The agent reported an error |

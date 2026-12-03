@@ -168,10 +168,11 @@ type claudeLine struct {
 	SessionID string `json:"session_id"`
 	Message   struct {
 		Content []struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Thinking string `json:"thinking"`
-			Name     string `json:"name"`
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
 	} `json:"message"`
 	Result  string `json:"result"`
@@ -213,7 +214,7 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 			case "thinking":
 				out = append(out, Event{Type: EventThinking, Text: c.Thinking, Raw: raw})
 			case "tool_use":
-				out = append(out, Event{Type: EventToolUse, Tool: c.Name, Raw: raw})
+				out = append(out, Event{Type: EventToolUse, Tool: c.Name, Text: toolSummary(c.Input), Raw: raw})
 			}
 		}
 	case "user":

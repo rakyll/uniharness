@@ -90,6 +90,11 @@ type agyLine struct {
 		TextDelta      string    `json:"text_delta"`
 		ThinkingDelta  string    `json:"thinking_delta"`
 		Usage          *agyUsage `json:"usage"`
+		ToolName       string    `json:"tool_name"`
+		ToolInfo       *struct {
+			Name       string          `json:"name"`
+			Parameters json.RawMessage `json:"parameters"`
+		} `json:"tool_info"`
 	} `json:"step_update"`
 	Result *struct {
 		ConversationID string    `json:"conversation_id"`
@@ -139,11 +144,21 @@ func (p *agyParser) parseLine(line []byte) []Event {
 			}
 		default:
 			// Any other step (run_command, view_file, ...) is a tool step.
+			tool, summary := s.StepType, ""
+			if s.ToolInfo != nil {
+				if s.ToolInfo.Name != "" {
+					tool = s.ToolInfo.Name
+				}
+				summary = toolSummary(s.ToolInfo.Parameters)
+			}
+			if s.ToolName != "" {
+				tool = s.ToolName
+			}
 			switch s.State {
 			case "ACTIVE", "RUNNING", "PENDING":
-				out = append(out, Event{Type: EventToolUse, Tool: s.StepType, Raw: raw})
+				out = append(out, Event{Type: EventToolUse, Tool: tool, Text: summary, Raw: raw})
 			case "DONE", "ERROR", "CANCELED":
-				out = append(out, Event{Type: EventToolDone, Tool: s.StepType, Raw: raw})
+				out = append(out, Event{Type: EventToolDone, Tool: tool, Raw: raw})
 			}
 		}
 	case "result":
