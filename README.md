@@ -117,6 +117,7 @@ See [SPEC.md](SPEC.md) for the full API specification.
 | `-input-timeout` | `30m` | Maximum time for one input |
 | `-sessions-dir` | `~/.openh/sessions` | Where sessions are stored (`none` keeps them in memory) |
 | `-idle-ttl` | `24h` | Delete sessions that have been idle this long |
+| `-process-idle-ttl` | `10m` | Stop a session's agent process after it has been idle this long |
 | `-max-sessions` | `100` | Maximum number of sessions |
 | `-rate-limit` | `20` | Requests per second per client |
 | `-tls-cert`, `-tls-key` | | Serve HTTPS |

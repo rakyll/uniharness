@@ -486,6 +486,12 @@ data: {"seq":12,"time":"…","type":"text","text":"…","raw":{…}}
 - An input that runs longer than `-input-timeout` (default 30 minutes) fails
   with error `"timed out"`.
 - Idle sessions are deleted after `-idle-ttl` (default 24 hours).
+- For Claude Code and Antigravity, a session keeps its agent process running
+  between inputs, so follow-up inputs skip the agent's startup. The process
+  is stopped when an input is canceled or times out, when the session is
+  deleted, or after `-process-idle-ttl` (default 10 minutes) without inputs;
+  the next input starts a new one that resumes the conversation. Codex starts
+  a new process for every input.
 - Sessions are stored in `-sessions-dir` (default `~/.openh/sessions`), one
   directory per session holding `session.json` and the event log
   `events.jsonl`, and are restored when the server starts. An input that was

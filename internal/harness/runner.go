@@ -37,41 +37,43 @@ type command struct {
 	bin   string
 	args  []string
 	dir   string
-	stdin string
-	// interactive keeps stdin open after writing the initial stdin content,
-	// so the parser can answer the harness (e.g. permission prompts). The
-	// parser must implement interactiveParser.
-	interactive bool
+	stdin string // runCommand only
 	// env is added to the server's environment (overriding same names).
 	env map[string]string
 }
 
-// interactiveParser is a lineParser that talks back to the harness.
-type interactiveParser interface {
-	lineParser
-	// attach is called before the first line is parsed. ctx ends when the
-	// process exits; in can write JSON lines to the harness' stdin.
-	attach(ctx context.Context, in *stdinWriter)
-}
-
-// stdinWriter serializes JSON lines written to a harness' stdin.
+// stdinWriter serializes lines written to a harness' stdin.
 type stdinWriter struct {
 	mu     sync.Mutex
 	w      io.WriteCloser
 	closed bool
 }
 
-func (s *stdinWriter) writeJSON(v any) error {
+// marshalLine returns v as a JSON line.
+func marshalLine(v any) ([]byte, error) {
 	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func (s *stdinWriter) writeJSON(v any) error {
+	b, err := marshalLine(v)
 	if err != nil {
 		return err
 	}
+	return s.writeRaw(b)
+}
+
+// writeRaw writes b, which must end with a newline.
+func (s *stdinWriter) writeRaw(b []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return io.ErrClosedPipe
 	}
-	_, err = s.w.Write(append(b, '\n'))
+	_, err := s.w.Write(b)
 	return err
 }
 
@@ -91,7 +93,8 @@ var waitDelay = 10 * time.Second
 
 // runCommand executes cmd, streams parsed events to emit and returns the
 // result. Cancelling ctx interrupts the harness (SIGINT to its process group,
-// then SIGKILL after waitDelay).
+// then SIGKILL after waitDelay). It is for CLIs that handle one input per
+// process; harnesses that keep a process across inputs use startProcess.
 //
 // The harness runs in its own process group. When it exits, whatever it left
 // behind in that group (tool commands, MCP servers, ...) is killed, and the
@@ -103,15 +106,7 @@ func runCommand(ctx context.Context, c command, p lineParser, emit func(Event)) 
 	setProcessGroup(cmd)
 	cmd.Cancel = func() error { return interruptProcess(cmd) }
 	cmd.WaitDelay = waitDelay
-
-	var in *stdinWriter
-	if c.interactive {
-		w, err := cmd.StdinPipe()
-		if err != nil {
-			return Result{}, err
-		}
-		in = &stdinWriter{w: w}
-	} else if c.stdin != "" {
+	if c.stdin != "" {
 		cmd.Stdin = strings.NewReader(c.stdin)
 	}
 	// stdout goes through an io.Pipe rather than cmd.StdoutPipe: Wait then
@@ -134,28 +129,6 @@ func runCommand(ctx context.Context, c command, p lineParser, emit func(Event)) 
 		pw.Close()
 		close(exited)
 	}()
-	// abort kills the harness and waits until it has been reaped.
-	abort := func() {
-		killProcessGroup(cmd)
-		go io.Copy(io.Discard, pr) // unblock output copying
-		<-exited
-	}
-
-	if in != nil {
-		procCtx, done := context.WithCancel(ctx)
-		defer done()
-		defer in.close()
-		p.(interactiveParser).attach(procCtx, in)
-		if c.stdin != "" {
-			in.mu.Lock()
-			_, err := io.WriteString(in.w, c.stdin)
-			in.mu.Unlock()
-			if err != nil {
-				abort()
-				return Result{}, fmt.Errorf("writing to %s: %w", c.bin, err)
-			}
-		}
-	}
 
 	sc := bufio.NewScanner(pr)
 	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)

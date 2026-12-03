@@ -141,18 +141,25 @@ func TestRunCommandCancelKillsProcessGroup(t *testing.T) {
 	}
 }
 
-func TestRunCommandStdinWriteErrorReaps(t *testing.T) {
-	// If writing the initial stdin fails, the process must still be
-	// killed and reaped rather than left behind.
+func TestProcessStdinWriteErrorReaps(t *testing.T) {
+	// If writing an input fails, the process must still be killed and
+	// reaped rather than left behind.
 	defer func(d time.Duration) { waitDelay = d }(waitDelay)
 	waitDelay = 300 * time.Millisecond
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	script := `sleep 300 & echo $! > ` + pidFile + `; exec 0<&-; while :; do sleep 1; done`
+	script := `trap '' INT; sleep 300 & echo $! > ` + pidFile + `; exec 0<&-; while :; do sleep 1; done`
+	lp, err := startProcess(command{bin: "/bin/sh", args: []string{"-c", script}}, &claudeParser{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	big := strings.Repeat("x", 1<<20) // larger than a pipe buffer
-	_, err := runCommand(context.Background(), command{bin: "/bin/sh", args: []string{"-c", script}, stdin: big, interactive: true},
-		&acpParser{pending: map[int]string{}}, func(Event) {})
-	if err == nil {
+	if _, err := lp.Send(context.Background(), Request{Prompt: big}, func(Event) {}); err == nil {
 		t.Fatal("expected a stdin write error")
+	}
+	select {
+	case <-lp.Exited():
+	case <-time.After(10 * time.Second):
+		t.Fatal("process was not reaped")
 	}
 	if alive(t, pidFile) {
 		t.Fatal("process group survived a stdin write error")

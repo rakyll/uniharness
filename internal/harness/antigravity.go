@@ -40,12 +40,20 @@ func (a *Antigravity) args(req Request) (args []string, mode string) {
 }
 
 func (a *Antigravity) Run(ctx context.Context, req Request, emit func(Event)) (Result, error) {
+	return runOnce(ctx, a, req, emit)
+}
+
+func (a *Antigravity) Start(req Request) (Process, error) {
 	bin, err := a.Binary()
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	args, mode := a.args(req)
 	p := newACPParser(req)
 	p.mode = mode
-	return runCommand(ctx, command{bin: bin, args: args, dir: req.WorkDir, interactive: true, env: req.Env}, p, emit)
+	lp, err := startProcess(command{bin: bin, args: args, dir: req.WorkDir, env: req.Env}, p)
+	if err != nil {
+		return nil, err
+	}
+	return lp, nil
 }

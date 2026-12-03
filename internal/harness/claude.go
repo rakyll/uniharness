@@ -8,16 +8,18 @@ import (
 	"strings"
 )
 
-// Claude wraps Anthropic's Claude Code CLI (`claude`) in headless print mode:
+// Claude wraps Anthropic's Claude Code CLI (`claude`) in headless print mode
+// with streaming input, so one process handles all inputs of a session:
 //
-//	claude -p --output-format stream-json --verbose [--resume ID] [--model M] < prompt
+//	claude -p --output-format stream-json --verbose --input-format stream-json [--resume ID] [--model M]
 //
-// With permission_mode "ask" it uses the CLI's streaming control protocol
-// (the one the Claude Agent SDK uses for canUseTool): the input is sent as a
-// stream-json user message and permission prompts arrive as control_request
-// lines, answered with control_response lines on stdin:
+// Each input is written to stdin as a stream-json user message and ends with
+// a result line; the CLI then waits for the next message until stdin closes.
+// With permission_mode "ask" it also uses the CLI's control protocol (the one
+// the Claude Agent SDK uses for canUseTool): permission prompts arrive as
+// control_request lines, answered with control_response lines on stdin:
 //
-//	claude -p --output-format stream-json --verbose --input-format stream-json --permission-prompt-tool stdio
+//	claude ... --permission-prompt-tool stdio
 type Claude struct {
 	// Path optionally overrides the binary location (default: "claude" on PATH).
 	Path string
@@ -31,7 +33,8 @@ func (c *Claude) Capabilities() Capabilities { return Capabilities{MCP: true, Ap
 func (c *Claude) args(req Request) []string {
 	// Claude Code omits thinking text in non-interactive runs unless the
 	// display is set explicitly. Some providers still return it empty.
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "summarized"}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
+		"--thinking-display", "summarized"}
 	if req.NativeSessionID != "" {
 		args = append(args, "--resume", req.NativeSessionID)
 	}
@@ -44,47 +47,44 @@ func (c *Claude) args(req Request) []string {
 	case PermissionBypass:
 		args = append(args, "--dangerously-skip-permissions")
 	case PermissionAsk:
-		args = append(args, "--input-format", "stream-json", "--permission-prompt-tool", "stdio")
+		args = append(args, "--permission-prompt-tool", "stdio")
 	}
 	return args
 }
 
 func (c *Claude) Run(ctx context.Context, req Request, emit func(Event)) (Result, error) {
+	return runOnce(ctx, c, req, emit)
+}
+
+func (c *Claude) Start(req Request) (Process, error) {
 	bin, err := c.Binary()
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	args := c.args(req)
+	cleanup := func() {}
 	if len(req.MCPServers) > 0 {
 		// MCP config may carry secrets (headers, env), so it goes into a
 		// private temp file rather than onto the command line where other
 		// local users could read it via ps.
-		path, cleanup, err := writeTempJSON(req.MCPServers)
+		path, rm, err := writeTempJSON(req.MCPServers)
 		if err != nil {
-			return Result{}, err
+			return nil, err
 		}
-		defer cleanup()
+		cleanup = rm
 		args = append(args, "--mcp-config", path)
 	}
 	p := &claudeParser{nativeID: req.NativeSessionID}
-	cmd := command{bin: bin, args: args, dir: req.WorkDir, stdin: req.Prompt, env: req.Env}
 	if req.PermissionMode == PermissionAsk {
-		// The input goes in as a stream-json user message and stdin stays
-		// open for control_response lines until the result arrives.
-		msg, err := json.Marshal(map[string]any{
-			"type":               "user",
-			"message":            map[string]any{"role": "user", "content": req.Prompt},
-			"parent_tool_use_id": nil,
-			"session_id":         "default",
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		cmd.stdin, cmd.interactive = string(msg)+"\n", true
 		p.approve = req.Approve
 	}
-	// The prompt is delivered on stdin so it can never be parsed as a flag.
-	return runCommand(ctx, cmd, p, emit)
+	lp, err := startProcess(command{bin: bin, args: args, dir: req.WorkDir, env: req.Env}, p)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	go func() { <-lp.Exited(); cleanup() }()
+	return lp, nil
 }
 
 func writeTempJSON(servers map[string]MCPServer) (string, func(), error) {
@@ -114,13 +114,28 @@ type claudeParser struct {
 	texts    []string
 	final    *Result
 
+	in *stdinWriter
 	// Set in permission_mode "ask".
 	approve func(context.Context, PermissionRequest) PermissionDecision
-	ctx     context.Context
-	in      *stdinWriter
+	ctx     context.Context // the current input's; nil between inputs
 }
 
-func (p *claudeParser) attach(ctx context.Context, in *stdinWriter) { p.ctx, p.in = ctx, in }
+func (p *claudeParser) attach(in *stdinWriter) { p.in = in }
+
+// begin returns the input as a stream-json user message. The prompt never
+// appears on the command line, so it can never be parsed as a flag.
+func (p *claudeParser) begin(ctx context.Context, req Request) ([]byte, error) {
+	p.texts, p.final, p.ctx = nil, nil, ctx
+	return marshalLine(map[string]any{
+		"type":               "user",
+		"message":            map[string]any{"role": "user", "content": req.Prompt},
+		"parent_tool_use_id": nil,
+		"session_id":         "default",
+	})
+}
+
+func (p *claudeParser) done() bool   { return p.final != nil }
+func (p *claudeParser) broken() bool { return false }
 
 // claudeControl is a control_request from the CLI.
 type claudeControl struct {
@@ -139,15 +154,16 @@ func (p *claudeParser) handleControl(line []byte) {
 	if err := json.Unmarshal(line, &c); err != nil || p.in == nil {
 		return
 	}
+	in, ctx, approve := p.in, p.ctx, p.approve
 	respond := func(response map[string]any) {
-		_ = p.in.writeJSON(map[string]any{"type": "control_response", "response": response})
+		_ = in.writeJSON(map[string]any{"type": "control_response", "response": response})
 	}
-	if c.Request.Subtype != "can_use_tool" || p.approve == nil {
+	if c.Request.Subtype != "can_use_tool" || approve == nil || ctx == nil {
 		respond(map[string]any{"subtype": "error", "request_id": c.RequestID, "error": "unsupported control request"})
 		return
 	}
 	go func() {
-		d := p.approve(p.ctx, PermissionRequest{Tool: c.Request.ToolName, Input: c.Request.Input})
+		d := approve(ctx, PermissionRequest{Tool: c.Request.ToolName, Input: c.Request.Input})
 		decision := map[string]any{"behavior": "deny", "message": d.Message}
 		if d.Allow {
 			input := c.Request.Input
@@ -237,9 +253,6 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 		}
 		p.final = &r
 		out = append(out, Event{Type: EventResult, Text: r.Text, Usage: r.Usage, Raw: raw})
-		if p.in != nil {
-			p.in.close() // the input is done; let the CLI exit
-		}
 	}
 	return out
 }

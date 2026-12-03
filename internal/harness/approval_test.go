@@ -31,36 +31,45 @@ func TestMain(m *testing.M) {
 func fakeClaude() {
 	in := bufio.NewScanner(os.Stdin)
 	out := json.NewEncoder(os.Stdout)
-	in.Scan() // the stream-json user message
-	var user struct {
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-	}
-	_ = json.Unmarshal(in.Bytes(), &user)
+	// Like the real CLI, it initializes before the first message arrives.
 	out.Encode(map[string]any{"type": "system", "subtype": "init", "session_id": "claude-sess"})
-	out.Encode(map[string]any{"type": "control_request", "request_id": "r1", "request": map[string]any{
-		"subtype": "can_use_tool", "tool_name": "Bash", "input": map[string]any{"command": "ls"}}})
-	in.Scan()
-	var resp struct {
-		Response struct {
-			RequestID string `json:"request_id"`
-			Response  struct {
-				Behavior     string          `json:"behavior"`
-				Message      string          `json:"message"`
-				UpdatedInput json.RawMessage `json:"updatedInput"`
+	for turn := 1; in.Scan(); turn++ { // one stream-json user message per input
+		var user struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		_ = json.Unmarshal(in.Bytes(), &user)
+		if user.Message.Content == "exit" {
+			os.Exit(2)
+		}
+		if user.Message.Content == "hang" {
+			time.Sleep(time.Hour)
+		}
+		out.Encode(map[string]any{"type": "control_request", "request_id": "r1", "request": map[string]any{
+			"subtype": "can_use_tool", "tool_name": "Bash", "input": map[string]any{"command": "ls"}}})
+		in.Scan()
+		var resp struct {
+			Response struct {
+				RequestID string `json:"request_id"`
+				Response  struct {
+					Behavior     string          `json:"behavior"`
+					Message      string          `json:"message"`
+					UpdatedInput json.RawMessage `json:"updatedInput"`
+				} `json:"response"`
 			} `json:"response"`
-		} `json:"response"`
-	}
-	_ = json.Unmarshal(in.Bytes(), &resp)
-	answer := fmt.Sprintf("%s:%s:%s", resp.Response.RequestID, resp.Response.Response.Behavior, resp.Response.Response.Message)
-	if resp.Response.Response.Behavior == "allow" {
-		answer += ":" + string(resp.Response.Response.UpdatedInput)
-	}
-	out.Encode(map[string]any{"type": "assistant", "session_id": "claude-sess", "message": map[string]any{
-		"content": []any{map[string]any{"type": "text", "text": answer}}}})
-	out.Encode(map[string]any{"type": "result", "subtype": "success", "result": answer, "session_id": "claude-sess"})
-	for in.Scan() { // the real CLI waits for stdin to close
+		}
+		_ = json.Unmarshal(in.Bytes(), &resp)
+		answer := fmt.Sprintf("%s:%s:%s", resp.Response.RequestID, resp.Response.Response.Behavior, resp.Response.Response.Message)
+		if resp.Response.Response.Behavior == "allow" {
+			answer += ":" + string(resp.Response.Response.UpdatedInput)
+		}
+		if turn > 1 {
+			answer = fmt.Sprintf("turn %d %s", turn, answer)
+		}
+		out.Encode(map[string]any{"type": "assistant", "session_id": "claude-sess", "message": map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": answer}}}})
+		out.Encode(map[string]any{"type": "result", "subtype": "success", "result": answer, "session_id": "claude-sess"})
 	}
 }
 
@@ -75,6 +84,7 @@ func fakeACP() {
 			"params": map[string]any{"sessionId": "acp-sess", "update": update}})
 	}
 	mode := ""
+	prompts := 0
 	for in.Scan() {
 		var m struct {
 			ID     json.RawMessage `json:"id"`
@@ -123,6 +133,9 @@ func fakeACP() {
 			text := r.ID + ":" + r.Result.Outcome.OptionID
 			if mode != "" {
 				text = mode + "|" + text
+			}
+			if prompts++; prompts > 1 {
+				text = fmt.Sprintf("turn %d %s", prompts, text)
 			}
 			notify(map[string]any{"sessionUpdate": "agent_message_chunk",
 				"content": map[string]any{"type": "text", "text": text}})
@@ -245,5 +258,94 @@ func TestACPAcceptEditsMode(t *testing.T) {
 	}
 	if thinking != "pondering" || tool != "run_command echo hi" {
 		t.Fatalf("thinking = %q, tool = %q", thinking, tool)
+	}
+}
+
+// sendAll sends inputs to p one after another and returns the results' text.
+func sendAll(t *testing.T, p Process, req Request, inputs ...string) []string {
+	t.Helper()
+	var out []string
+	for _, in := range inputs {
+		req.Prompt = in
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		res, err := p.Send(ctx, req, func(Event) {})
+		cancel()
+		if err != nil {
+			t.Fatalf("input %q: %v", in, err)
+		}
+		out = append(out, res.Text)
+	}
+	return out
+}
+
+func TestClaudeProcessReuse(t *testing.T) {
+	t.Setenv("OPENH_FAKE", "claude")
+	c := &Claude{Path: os.Args[0]}
+	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAsk,
+		Approve: func(context.Context, PermissionRequest) PermissionDecision { return PermissionDecision{Allow: true} }}
+	p, err := c.Start(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	got := sendAll(t, p, req, "one", "two")
+	want := []string{`r1:allow::{"command":"ls"}`, `turn 2 r1:allow::{"command":"ls"}`}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("results = %q, want %q (one process for both inputs)", got, want)
+	}
+
+	// The process dies in the middle of an input: the input fails and the
+	// process is gone.
+	req.Prompt = "exit"
+	if _, err := p.Send(context.Background(), req, func(Event) {}); err == nil || !strings.Contains(err.Error(), "code 2") {
+		t.Fatalf("err = %v, want exit code 2", err)
+	}
+	select {
+	case <-p.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("process not reaped")
+	}
+	if _, err := p.Send(context.Background(), req, func(Event) {}); err == nil {
+		t.Fatal("Send on an exited process succeeded")
+	}
+}
+
+func TestClaudeProcessCancel(t *testing.T) {
+	defer func(d time.Duration) { waitDelay = d }(waitDelay)
+	waitDelay = 300 * time.Millisecond
+	t.Setenv("OPENH_FAKE", "claude")
+	c := &Claude{Path: os.Args[0]}
+	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAcceptEdits, Prompt: "hang"}
+	p, err := c.Start(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := p.Send(ctx, req, func(Event) {}); err != context.DeadlineExceeded {
+		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-p.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled process was not stopped")
+	}
+}
+
+func TestACPProcessReuse(t *testing.T) {
+	t.Setenv("OPENH_FAKE", "acp")
+	a := &Antigravity{Path: os.Args[0]}
+	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAsk,
+		Approve: func(context.Context, PermissionRequest) PermissionDecision { return PermissionDecision{Allow: true} }}
+	p, err := a.Start(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	got := sendAll(t, p, req, "one", "two", "three")
+	want := []string{"p1:yes", "turn 2 p1:yes", "turn 3 p1:yes"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("results = %q, want %q (one process for all inputs)", got, want)
 	}
 }

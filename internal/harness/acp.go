@@ -8,25 +8,34 @@ import (
 
 // acpParser drives an agent that speaks the Agent Client Protocol (ACP,
 // https://agentclientprotocol.com) over stdio: JSON-RPC 2.0, one message per
-// line. openh acts as the client. One instance handles one input:
+// line. openh acts as the client. The handshake runs once per process,
+// right after it starts (overlapping with the first input's arrival):
 //
 //	initialize → session/new (or session/resume → session/load) →
-//	[session/set_mode] → [session/set_model] → session/prompt → close stdin
+//	[session/set_mode] → [session/set_model]
+//
+// and then every input is one session/prompt call. The agent exits when
+// stdin closes.
 //
 // The agent's session/request_permission calls are answered through
 // Request.Approve, which is what makes permission_mode "ask" work. Without
 // an Approve callback they are denied.
 type acpParser struct {
-	req      Request
-	nativeID string // ACP session id
-	mode     string // ACP session mode to set before prompting, if any
+	req      Request // session settings; Prompt is the current input's
+	nativeID string  // ACP session id
+	mode     string  // ACP session mode to set before prompting, if any
 	modeSet  bool
-	ctx      context.Context
 	in       *stdinWriter
 
 	nextID    int
 	pending   map[int]string // request id → method
 	replaying bool           // session/load replays history; ignore it
+	ready     bool           // handshake done; prompts can be sent
+	fatal     *Result        // the handshake failed; the process is unusable
+
+	// The current input.
+	ctx       context.Context // nil between inputs
+	prompting bool            // an input is waiting for or running session/prompt
 	text      strings.Builder
 	final     *Result
 }
@@ -47,8 +56,8 @@ type acpMessage struct {
 	} `json:"error,omitempty"`
 }
 
-func (p *acpParser) attach(ctx context.Context, in *stdinWriter) {
-	p.ctx, p.in = ctx, in
+func (p *acpParser) attach(in *stdinWriter) {
+	p.in = in
 	p.call("initialize", map[string]any{
 		"protocolVersion": 1,
 		// openh does not offer file system or terminal access to the agent;
@@ -60,10 +69,36 @@ func (p *acpParser) attach(ctx context.Context, in *stdinWriter) {
 	})
 }
 
-func (p *acpParser) call(method string, params any) {
+// begin starts an input. The prompt is sent right away if the handshake is
+// done, otherwise as soon as it completes.
+func (p *acpParser) begin(ctx context.Context, req Request) ([]byte, error) {
+	p.ctx, p.final, p.prompting = ctx, nil, true
+	p.text.Reset()
+	p.req.Prompt = req.Prompt
+	if p.fatal != nil {
+		r := *p.fatal
+		p.final = &r
+		return nil, nil
+	}
+	if !p.ready {
+		return nil, nil
+	}
+	return p.promptLine()
+}
+
+func (p *acpParser) done() bool   { return p.final != nil }
+func (p *acpParser) broken() bool { return p.fatal != nil }
+
+func (p *acpParser) request(method string, params any) ([]byte, error) {
 	p.nextID++
 	p.pending[p.nextID] = method
-	_ = p.in.writeJSON(map[string]any{"jsonrpc": "2.0", "id": p.nextID, "method": method, "params": params})
+	return marshalLine(map[string]any{"jsonrpc": "2.0", "id": p.nextID, "method": method, "params": params})
+}
+
+func (p *acpParser) call(method string, params any) {
+	if b, err := p.request(method, params); err == nil {
+		_ = p.in.writeRaw(b)
+	}
 }
 
 func (p *acpParser) reply(id json.RawMessage, result any) {
@@ -78,10 +113,23 @@ func (p *acpParser) sessionParams() map[string]any {
 	return map[string]any{"sessionId": p.nativeID, "cwd": p.req.WorkDir, "mcpServers": []any{}}
 }
 
+// finish ends the current input with r.
 func (p *acpParser) finish(r Result) {
 	r.NativeSessionID = p.nativeID
 	p.final = &r
-	p.in.close() // the agent exits when stdin closes
+	p.prompting = false
+}
+
+// fail records that the handshake failed. The current input, if any, ends
+// with the error and so will any later one.
+func (p *acpParser) fail(msg string, raw json.RawMessage) []Event {
+	r := Result{IsError: true, Text: msg, NativeSessionID: p.nativeID}
+	p.fatal = &r
+	if !p.prompting {
+		return nil
+	}
+	p.finish(r)
+	return []Event{{Type: EventError, Text: msg, Raw: raw}}
 }
 
 func (p *acpParser) parseLine(line []byte) []Event {
@@ -116,8 +164,7 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 	switch method {
 	case "initialize":
 		if failed {
-			p.finish(Result{IsError: true, Text: "initialize failed: " + m.Error.Message})
-			return []Event{{Type: EventError, Text: m.Error.Message, Raw: raw}}
+			return p.fail("initialize failed: "+m.Error.Message, raw)
 		}
 		if p.nativeID != "" {
 			p.call("session/resume", p.sessionParams())
@@ -130,14 +177,13 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 			p.call("session/load", p.sessionParams())
 			return nil
 		}
-		p.startPrompt()
+		p.configure()
 	case "session/load":
 		p.replaying = false
 		if failed {
-			p.finish(Result{IsError: true, Text: "could not resume session: " + m.Error.Message})
-			return []Event{{Type: EventError, Text: m.Error.Message, Raw: raw}}
+			return p.fail("could not resume session: "+m.Error.Message, raw)
 		}
-		p.startPrompt()
+		p.configure()
 	case "session/new":
 		var r struct {
 			SessionID string `json:"sessionId"`
@@ -147,19 +193,18 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 			if failed {
 				msg += ": " + m.Error.Message
 			}
-			p.finish(Result{IsError: true, Text: msg})
-			return []Event{{Type: EventError, Text: msg, Raw: raw}}
+			return p.fail(msg, raw)
 		}
 		p.nativeID = r.SessionID
-		p.startPrompt()
+		p.configure()
 		return []Event{{Type: EventSession, NativeID: r.SessionID, Raw: raw}}
 	case "session/set_mode":
 		// Best effort, like set_model.
 		p.modeSet = true
-		p.startPrompt()
+		p.configure()
 	case "session/set_model":
 		// Best effort: an unknown model leaves the agent's default in place.
-		p.sendPrompt()
+		p.handshakeDone()
 	case "session/prompt":
 		if failed {
 			p.finish(Result{IsError: true, Text: m.Error.Message})
@@ -186,7 +231,8 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 	return nil
 }
 
-func (p *acpParser) startPrompt() {
+// configure applies the session mode and model, then completes the handshake.
+func (p *acpParser) configure() {
 	if p.mode != "" && !p.modeSet {
 		p.call("session/set_mode", map[string]any{"sessionId": p.nativeID, "modeId": p.mode})
 		return
@@ -195,11 +241,21 @@ func (p *acpParser) startPrompt() {
 		p.call("session/set_model", map[string]any{"sessionId": p.nativeID, "modelId": p.req.Model})
 		return
 	}
-	p.sendPrompt()
+	p.handshakeDone()
 }
 
-func (p *acpParser) sendPrompt() {
-	p.call("session/prompt", map[string]any{
+// handshakeDone sends the prompt of an input that arrived during the handshake.
+func (p *acpParser) handshakeDone() {
+	p.ready = true
+	if p.prompting {
+		if b, err := p.promptLine(); err == nil {
+			_ = p.in.writeRaw(b)
+		}
+	}
+}
+
+func (p *acpParser) promptLine() ([]byte, error) {
+	return p.request("session/prompt", map[string]any{
 		"sessionId": p.nativeID,
 		"prompt":    []any{map[string]any{"type": "text", "text": p.req.Prompt}},
 	})
@@ -289,16 +345,21 @@ func (p *acpParser) handleAgentRequest(m acpMessage) {
 		}
 		return ""
 	}
+	ctx, approve := p.ctx, p.req.Approve
+	if ctx == nil { // not during an input: nobody can answer
+		p.reply(m.ID, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+		return
+	}
 	go func() {
 		var d PermissionDecision // deny unless asked and allowed
-		if p.req.Approve != nil {
-			d = p.req.Approve(p.ctx, PermissionRequest{Tool: r.ToolCall.tool(), Title: r.ToolCall.Title, Input: r.ToolCall.RawInput})
+		if approve != nil {
+			d = approve(ctx, PermissionRequest{Tool: r.ToolCall.tool(), Title: r.ToolCall.Title, Input: r.ToolCall.RawInput})
 		}
 		option := pick("reject_once", "reject_always")
 		if d.Allow {
 			option = pick("allow_once", "allow_always")
 		}
-		if option == "" || p.ctx.Err() != nil {
+		if option == "" || ctx.Err() != nil {
 			p.reply(m.ID, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
 			return
 		}

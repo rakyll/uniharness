@@ -81,6 +81,12 @@ type Config struct {
 	IdleTTL time.Duration
 	// InputTimeout bounds how long a harness may spend on one input (0 = 30m).
 	InputTimeout time.Duration
+	// ProcessIdleTTL stops a session's agent process after it has been idle
+	// this long (0 = 10m). Agents that support it (see harness.Live) keep
+	// one process per session between inputs so follow-ups start faster;
+	// a stopped process is restarted, resuming the conversation, on the
+	// next input.
+	ProcessIdleTTL time.Duration
 	// EventBuffer is the number of past events retained per session for
 	// replay to late subscribers (0 = 10000).
 	EventBuffer int
@@ -173,6 +179,8 @@ type Session struct {
 	updatedAt      time.Time
 	last           *Result
 	cancel         context.CancelFunc
+	proc           harness.Process // running agent process kept between inputs, if any
+	procUsed       time.Time       // when proc last finished an input
 	permissions    map[string]*pendingPermission
 	closedSeq      int64 // seq of the closed event, once published
 
@@ -377,6 +385,9 @@ func NewManager(cfg Config, reg *harness.Registry) (*Manager, error) {
 	if cfg.InputTimeout <= 0 {
 		cfg.InputTimeout = 30 * time.Minute
 	}
+	if cfg.ProcessIdleTTL <= 0 {
+		cfg.ProcessIdleTTL = 10 * time.Minute
+	}
 	if cfg.EventBuffer <= 0 {
 		cfg.EventBuffer = 10000
 	}
@@ -418,13 +429,14 @@ func (m *Manager) Shutdown() {
 	m.mu.Unlock()
 	for _, s := range ss {
 		if s.store == nil {
-			closeSession(s)
+			m.closeSession(s)
 			continue
 		}
 		s.mu.Lock()
 		if s.cancel != nil {
 			s.cancel() // the input ends as canceled and is persisted as such
 		}
+		m.stopProc(s.takeProcLocked())
 		s.mu.Unlock()
 	}
 	m.stop()
@@ -606,7 +618,7 @@ func (m *Manager) Delete(id string) error {
 	if !ok {
 		return ErrNotFound
 	}
-	closeSession(s)
+	m.closeSession(s)
 	if s.store != nil {
 		s.mu.Lock()
 		if s.evFile != nil {
@@ -622,7 +634,7 @@ func (m *Manager) Delete(id string) error {
 	return nil
 }
 
-func closeSession(s *Session) {
+func (m *Manager) closeSession(s *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.status == StatusClosed {
@@ -631,6 +643,7 @@ func closeSession(s *Session) {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	m.stopProc(s.takeProcLocked())
 	s.setStatusLocked(StatusClosed)
 	for c := range s.subs {
 		close(c)
@@ -803,7 +816,13 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 		}
 		s.publishLocked(ev)
 	}
-	out, err := s.h.Run(ctx, req, emit)
+	var out harness.Result
+	var err error
+	if live, ok := s.h.(harness.Live); ok {
+		out, err = m.runLive(ctx, s, live, req, emit)
+	} else {
+		out, err = s.h.Run(ctx, req, emit)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -834,6 +853,73 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 	}
 	s.cancel = nil
 	s.saveLocked()
+}
+
+// runLive sends an input to the session's agent process, starting one
+// (which resumes the conversation) if the session has none or it exited.
+func (m *Manager) runLive(ctx context.Context, s *Session, live harness.Live, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return harness.Result{}, err
+	}
+	s.mu.Lock()
+	proc := s.proc
+	if proc != nil && exited(proc) {
+		proc, s.proc = nil, nil
+	}
+	s.mu.Unlock()
+	if proc == nil {
+		var err error
+		if proc, err = live.Start(req); err != nil {
+			return harness.Result{}, err
+		}
+		s.mu.Lock()
+		if s.status == StatusClosed { // closed while starting
+			s.mu.Unlock()
+			m.stopProc(proc)
+			return harness.Result{}, context.Canceled
+		}
+		s.proc = proc
+		s.mu.Unlock()
+	}
+	out, err := proc.Send(ctx, req, emit)
+	s.mu.Lock()
+	if s.proc == proc {
+		if exited(proc) {
+			s.proc = nil // canceled, crashed or unusable: the next input starts a new one
+		} else {
+			s.procUsed = time.Now()
+		}
+	}
+	s.mu.Unlock()
+	return out, err
+}
+
+func exited(p harness.Process) bool {
+	select {
+	case <-p.Exited():
+		return true
+	default:
+		return false
+	}
+}
+
+// takeProcLocked detaches the session's agent process. s.mu must be held.
+func (s *Session) takeProcLocked() harness.Process {
+	p := s.proc
+	s.proc = nil
+	return p
+}
+
+// stopProc stops an agent process in the background. Shutdown waits for it.
+func (m *Manager) stopProc(p harness.Process) {
+	if p == nil {
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		p.Close()
+	}()
 }
 
 // Cancel interrupts the input the session is currently processing.
@@ -872,6 +958,8 @@ func (m *Manager) reapIdle(now time.Time) {
 		s.mu.Lock()
 		if s.status == StatusIdle && now.Sub(s.updatedAt) > m.cfg.IdleTTL {
 			stale = append(stale, id)
+		} else if s.status == StatusIdle && s.proc != nil && now.Sub(s.procUsed) > m.cfg.ProcessIdleTTL {
+			m.stopProc(s.takeProcLocked())
 		}
 		s.mu.Unlock()
 	}

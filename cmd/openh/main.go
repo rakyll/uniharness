@@ -41,6 +41,7 @@ func run() error {
 		allowStdio   = flag.Bool("allow-mcp-stdio", false, "allow sessions to configure stdio MCP servers (runs arbitrary local commands)")
 		maxSessions  = flag.Int("max-sessions", 100, "maximum number of live sessions")
 		idleTTL      = flag.Duration("idle-ttl", 24*time.Hour, "close sessions idle for longer than this")
+		procIdleTTL  = flag.Duration("process-idle-ttl", 10*time.Minute, "stop a session's agent process after it has been idle this long (it restarts on the next input)")
 		inputTimeout = flag.Duration("input-timeout", 30*time.Minute, "maximum time an agent may spend on one input")
 		sessionsDir  = flag.String("sessions-dir", "", `directory where sessions are stored (default "~/.openh/sessions"; "none" keeps them in memory)`)
 		rateLimit    = flag.Float64("rate-limit", 20, "requests per second per client IP (0 disables)")
@@ -91,7 +92,7 @@ func run() error {
 
 	mgr, err := session.NewManager(session.Config{
 		AllowedRoots: roots, AllowBypass: *allowBypass, AllowMCPStdio: *allowStdio, MaxSessions: *maxSessions,
-		IdleTTL: *idleTTL, InputTimeout: *inputTimeout, SessionsDir: *sessionsDir, Logger: log,
+		IdleTTL: *idleTTL, ProcessIdleTTL: *procIdleTTL, InputTimeout: *inputTimeout, SessionsDir: *sessionsDir, Logger: log,
 	}, reg)
 	if err != nil {
 		return err

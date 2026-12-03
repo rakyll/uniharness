@@ -145,6 +145,8 @@ var (
 	_ Harness = (*Claude)(nil)
 	_ Harness = (*Codex)(nil)
 	_ Harness = (*Antigravity)(nil)
+	_ Live    = (*Claude)(nil)
+	_ Live    = (*Antigravity)(nil)
 )
 
 // Registry holds the set of available harnesses.
