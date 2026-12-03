@@ -188,7 +188,7 @@ client that streams the first input of a new session learns its id up front.
   "output": "This repository is…",
   "usage": {"input_tokens": 1200, "output_tokens": 300, "cached_tokens": 800, "total_tokens": 1500},
   "started_at": "2026-12-03T03:20:42.121684Z",
-  "ended_at": "2026-12-03T03:21:06.04495Z"
+  "finished_at": "2026-12-03T03:21:06.04495Z"
 }
 ```
 
@@ -201,7 +201,7 @@ client that streams the first input of a new session learns its id up front.
 | `usage` | object | Token usage, when the agent reports it: `input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens` |
 | `error` | string | Why the input `failed` or was `canceled` (e.g. `"canceled"`, `"timed out"`, or the agent's error output) |
 | `started_at` | string | When the input was accepted |
-| `ended_at` | string | When the agent finished, once it has |
+| `finished_at` | string | When the agent finished, whether it completed, failed or was canceled |
 
 #### Errors
 

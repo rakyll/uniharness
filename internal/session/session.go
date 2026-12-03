@@ -102,14 +102,14 @@ type CreateOptions struct {
 
 // Result is the outcome of one input sent to a session.
 type Result struct {
-	SessionID string         `json:"session_id"`
-	Status    ResultStatus   `json:"status"`
-	Input     string         `json:"input"`
-	Output    string         `json:"output,omitempty"`
-	Usage     *harness.Usage `json:"usage,omitempty"`
-	Error     string         `json:"error,omitempty"`
-	StartedAt time.Time      `json:"started_at"`
-	EndedAt   *time.Time     `json:"ended_at,omitempty"`
+	SessionID  string         `json:"session_id"`
+	Status     ResultStatus   `json:"status"`
+	Input      string         `json:"input"`
+	Output     string         `json:"output,omitempty"`
+	Usage      *harness.Usage `json:"usage,omitempty"`
+	Error      string         `json:"error,omitempty"`
+	StartedAt  time.Time      `json:"started_at"`
+	FinishedAt *time.Time     `json:"finished_at,omitempty"`
 }
 
 // Pending tracks an input while the harness processes it.
@@ -745,7 +745,7 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 	}
 	res := p.res
 	now := time.Now().UTC()
-	res.EndedAt = &now
+	res.FinishedAt = &now
 	res.Usage = out.Usage
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
