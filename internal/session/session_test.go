@@ -1,0 +1,222 @@
+package session
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rakyll/openh/internal/harness"
+)
+
+// fakeHarness echoes the input back, optionally blocking until released.
+type fakeHarness struct {
+	block chan struct{}
+	reqs  chan harness.Request
+}
+
+func (f *fakeHarness) Name() string                       { return "fake" }
+func (f *fakeHarness) DisplayName() string                { return "Fake" }
+func (f *fakeHarness) Binary() (string, error)            { return "/bin/true", nil }
+func (f *fakeHarness) Capabilities() harness.Capabilities { return harness.Capabilities{MCP: true} }
+func (f *fakeHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	if f.reqs != nil {
+		f.reqs <- req
+	}
+	emit(harness.Event{Type: harness.EventSession, NativeID: "native-1"})
+	if f.block != nil {
+		select {
+		case <-f.block:
+		case <-ctx.Done():
+			return harness.Result{}, ctx.Err()
+		}
+	}
+	emit(harness.Event{Type: harness.EventText, Text: "echo: " + req.Prompt})
+	return harness.Result{NativeSessionID: "native-1", Text: "echo: " + req.Prompt}, nil
+}
+
+func newTestManager(t *testing.T, h harness.Harness) (*Manager, string) {
+	t.Helper()
+	root := t.TempDir()
+	m, err := NewManager(Config{AllowedRoots: []string{root}}, harness.NewRegistry(h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Shutdown)
+	real, _ := filepath.EvalSymlinks(root)
+	return m, real
+}
+
+func TestSessionLifecycle(t *testing.T) {
+	f := &fakeHarness{reqs: make(chan harness.Request, 4)}
+	m, root := newTestManager(t, f)
+
+	s, err := m.Create(CreateOptions{Harness: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Info().WorkDir != root {
+		t.Fatalf("workdir = %q, want %q", s.Info().WorkDir, root)
+	}
+
+	p1, err := m.Send(s.ID(), "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p1.Done()
+	if r := <-f.reqs; r.NativeSessionID != "" {
+		t.Fatalf("first input req = %+v", r)
+	}
+	if got := p1.Result(); got.Status != ResultCompleted || got.Output != "echo: hello" || got.SessionID != s.ID() {
+		t.Fatalf("result = %+v", got)
+	}
+	if lr := s.Info().LastResult; lr == nil || lr.Input != "hello" {
+		t.Fatalf("last_result = %+v", lr)
+	}
+
+	// The second input must resume the native session.
+	p2, _ := m.Send(s.ID(), "again")
+	<-p2.Done()
+	if r := <-f.reqs; r.NativeSessionID != "native-1" {
+		t.Fatalf("second input req = %+v", r)
+	}
+
+	replay, _, cancel := s.Subscribe(0)
+	cancel()
+	var seq []string
+	for _, ev := range replay {
+		if ev.Type == EventSessionStatus || ev.Type == EventStatus {
+			seq = append(seq, string(ev.Type)+":"+ev.Status)
+		}
+	}
+	one := "session_status:running status:running status:completed session_status:idle"
+	want := one + " " + one // two inputs
+	if got := strings.Join(seq, " "); got != want {
+		t.Fatalf("status sequence\n got  %s\n want %s", got, want)
+	}
+	if err := m.Delete(s.ID()); err != nil {
+		t.Fatal(err)
+	}
+	replay, _, cancel = s.Subscribe(0)
+	cancel()
+	if last := replay[len(replay)-1]; last.Type != EventSessionStatus || last.Status != "closed" {
+		t.Fatalf("last event = %+v, want session_status closed", last)
+	}
+	if _, err := m.Get(s.ID()); err != ErrNotFound {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestBusyAndCancel(t *testing.T) {
+	f := &fakeHarness{block: make(chan struct{})}
+	m, _ := newTestManager(t, f)
+	s, _ := m.Create(CreateOptions{Harness: "fake"})
+	p1, err := m.Send(s.ID(), "long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Send(s.ID(), "second"); err != ErrBusy {
+		t.Fatalf("err = %v, want ErrBusy", err)
+	}
+	if err := m.Cancel(s.ID()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p1.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("input not canceled")
+	}
+	if got := p1.Result(); got.Status != ResultCanceled {
+		t.Fatalf("status = %s", got.Status)
+	}
+	if s.Info().Status != StatusIdle {
+		t.Fatal("session should be idle after cancel")
+	}
+}
+
+func TestWorkDirValidation(t *testing.T) {
+	m, root := newTestManager(t, &fakeHarness{})
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sibling := root + "-evil"
+	_ = os.Mkdir(sibling, 0o755)
+	t.Cleanup(func() { os.RemoveAll(sibling) })
+	link := filepath.Join(root, "escape")
+	_ = os.Symlink(os.TempDir(), link)
+
+	cases := []struct {
+		dir string
+		ok  bool
+	}{
+		{"", true},
+		{root, true},
+		{sub, true},
+		{filepath.Join(sub, ".."), true},
+		{"relative/path", false},
+		{filepath.Join(root, ".."), false},
+		{sibling, false},
+		{link, false},
+		{filepath.Join(root, "missing"), false},
+	}
+	for _, c := range cases {
+		_, err := m.ResolveWorkDir(c.dir)
+		if (err == nil) != c.ok {
+			t.Errorf("ResolveWorkDir(%q) err=%v, want ok=%v", c.dir, err, c.ok)
+		}
+	}
+}
+
+func TestCreateValidation(t *testing.T) {
+	m, _ := newTestManager(t, &fakeHarness{})
+	bad := []CreateOptions{
+		{Harness: "nope"},
+		{Harness: "fake", PermissionMode: "bypass"}, // not allowed by config
+		{Harness: "fake", PermissionMode: "yolo"},
+		{Harness: "fake", Model: "--dangerously-skip-permissions"},
+		{Harness: "fake", Model: "a b"},
+	}
+	for _, o := range bad {
+		if _, err := m.Create(o); err == nil {
+			t.Errorf("Create(%+v) succeeded, want error", o)
+		}
+	}
+	if _, err := m.Create(CreateOptions{Harness: "fake", Model: "claude-sonnet-4.5"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMCPServers(t *testing.T) {
+	f := &fakeHarness{reqs: make(chan harness.Request, 1)}
+	m, _ := newTestManager(t, f)
+	remote := map[string]harness.MCPServer{"remote": {URL: "https://mcp.example.com/mcp", Headers: map[string]string{"Authorization": "Bearer secret"}}}
+	stdio := map[string]harness.MCPServer{"fs": {Command: "npx"}}
+
+	if _, err := m.Create(CreateOptions{Harness: "fake", MCPServers: stdio}); err == nil {
+		t.Fatal("stdio MCP must be rejected by default")
+	}
+	s, err := m.Create(CreateOptions{Harness: "fake", MCPServers: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Info().MCPServers; len(got) != 1 || got[0] != "remote" {
+		t.Fatalf("info mcp_servers = %v", got)
+	}
+	e, _ := m.Send(s.ID(), "hi")
+	<-e.Done()
+	if r := <-f.reqs; r.MCPServers["remote"].Headers["Authorization"] != "Bearer secret" {
+		t.Fatalf("mcp servers not passed to harness: %+v", r.MCPServers)
+	}
+}
+
+func TestReapIdle(t *testing.T) {
+	m, _ := newTestManager(t, &fakeHarness{})
+	s, _ := m.Create(CreateOptions{Harness: "fake"})
+	m.reapIdle(time.Now().Add(48 * time.Hour))
+	if _, err := m.Get(s.ID()); err != ErrNotFound {
+		t.Fatal("idle session was not reaped")
+	}
+}

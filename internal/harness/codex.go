@@ -1,0 +1,154 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// Codex wraps OpenAI's Codex CLI (`codex`) in non-interactive `exec` mode:
+//
+//	codex exec --json --skip-git-repo-check [-m M] [sandbox flags] -C DIR -- PROMPT
+//	codex exec --json --skip-git-repo-check [...] -C DIR resume ID -- PROMPT
+type Codex struct {
+	// Path optionally overrides the binary location (default: "codex" on PATH).
+	Path string
+}
+
+func (c *Codex) Name() string               { return "codex" }
+func (c *Codex) DisplayName() string        { return "OpenAI Codex" }
+func (c *Codex) Binary() (string, error)    { return lookBinary(c.Path, "codex") }
+func (c *Codex) Capabilities() Capabilities { return Capabilities{MCP: true} }
+
+func (c *Codex) args(req Request) []string {
+	args := []string{"exec", "--json", "--skip-git-repo-check"}
+	if req.Model != "" {
+		args = append(args, "-m", req.Model)
+	}
+	switch req.PermissionMode {
+	case PermissionPlan:
+		args = append(args, "--sandbox", "read-only")
+	case PermissionAcceptEdits:
+		args = append(args, "--full-auto")
+	case PermissionBypass:
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	}
+	if req.WorkDir != "" {
+		args = append(args, "-C", req.WorkDir)
+	}
+	// TODO(security): Codex only accepts MCP servers as -c overrides, so any
+	// secrets in headers/env are visible in the local process list.
+	args = append(args, codexMCPOverrides(req.MCPServers)...)
+	if req.NativeSessionID != "" {
+		args = append(args, "resume", req.NativeSessionID)
+	}
+	// "--" guarantees the prompt is treated as a positional argument even if
+	// it starts with a dash.
+	return append(args, "--", req.Prompt)
+}
+
+func (c *Codex) Run(ctx context.Context, req Request, emit func(Event)) (Result, error) {
+	bin, err := c.Binary()
+	if err != nil {
+		return Result{}, err
+	}
+	return runCommand(ctx, command{bin: bin, args: c.args(req), dir: req.WorkDir},
+		&codexParser{nativeID: req.NativeSessionID}, emit)
+}
+
+type codexParser struct {
+	nativeID string
+	lastMsg  string
+	usage    *Usage
+	failed   bool
+}
+
+type codexLine struct {
+	Type     string `json:"type"`
+	ThreadID string `json:"thread_id"`
+	Message  string `json:"message"`
+	Item     *struct {
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Command string `json:"command"`
+		Tool    string `json:"tool"`
+		Server  string `json:"server"`
+		Query   string `json:"query"`
+		Message string `json:"message"`
+	} `json:"item"`
+	Usage *struct {
+		InputTokens       int64 `json:"input_tokens"`
+		CachedInputTokens int64 `json:"cached_input_tokens"`
+		OutputTokens      int64 `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (p *codexParser) parseLine(line []byte) []Event {
+	var l codexLine
+	if err := json.Unmarshal(line, &l); err != nil {
+		return nil
+	}
+	raw := json.RawMessage(append([]byte(nil), line...))
+	switch l.Type {
+	case "thread.started":
+		if l.ThreadID != "" {
+			p.nativeID = l.ThreadID
+			return []Event{{Type: EventSession, NativeID: l.ThreadID, Raw: raw}}
+		}
+	case "item.started":
+		if l.Item == nil {
+			return nil
+		}
+		switch l.Item.Type {
+		case "command_execution":
+			return []Event{{Type: EventToolUse, Tool: "shell", Text: l.Item.Command, Raw: raw}}
+		case "mcp_tool_call":
+			return []Event{{Type: EventToolUse, Tool: l.Item.Server + "." + l.Item.Tool, Raw: raw}}
+		case "web_search":
+			return []Event{{Type: EventToolUse, Tool: "web_search", Text: l.Item.Query, Raw: raw}}
+		}
+	case "item.completed":
+		if l.Item == nil {
+			return nil
+		}
+		switch l.Item.Type {
+		case "agent_message":
+			p.lastMsg = l.Item.Text
+			return []Event{{Type: EventText, Text: l.Item.Text, Raw: raw}}
+		case "reasoning":
+			return []Event{{Type: EventThinking, Text: l.Item.Text, Raw: raw}}
+		case "command_execution", "mcp_tool_call", "web_search":
+			return []Event{{Type: EventToolDone, Raw: raw}}
+		case "file_change":
+			return []Event{{Type: EventToolUse, Tool: "file_change", Raw: raw}}
+		case "error":
+			return []Event{{Type: EventError, Text: l.Item.Message, Raw: raw}}
+		}
+	case "turn.completed":
+		if l.Usage != nil {
+			p.usage = &Usage{
+				InputTokens:  l.Usage.InputTokens,
+				OutputTokens: l.Usage.OutputTokens,
+				CachedTokens: l.Usage.CachedInputTokens,
+				TotalTokens:  l.Usage.InputTokens + l.Usage.OutputTokens,
+			}
+		}
+		return []Event{{Type: EventResult, Text: p.lastMsg, Usage: p.usage, Raw: raw}}
+	case "turn.failed":
+		p.failed = true
+		msg := ""
+		if l.Error != nil {
+			msg = l.Error.Message
+		}
+		return []Event{{Type: EventError, Text: msg, Raw: raw}}
+	case "error":
+		return []Event{{Type: EventError, Text: l.Message, Raw: raw}}
+	}
+	return nil
+}
+
+func (p *codexParser) result() Result {
+	return Result{NativeSessionID: p.nativeID, Text: p.lastMsg, Usage: p.usage, IsError: p.failed}
+}

@@ -1,0 +1,211 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/openh/internal/session"
+)
+
+const testToken = "test-token-0123456789abcdef"
+
+type echoHarness struct{}
+
+func (echoHarness) Name() string                       { return "echo" }
+func (echoHarness) DisplayName() string                { return "Echo" }
+func (echoHarness) Binary() (string, error)            { return "/bin/echo", nil }
+func (echoHarness) Capabilities() harness.Capabilities { return harness.Capabilities{} }
+func (echoHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	emit(harness.Event{Type: harness.EventSession, NativeID: "n1"})
+	emit(harness.Event{Type: harness.EventText, Text: req.Prompt})
+	return harness.Result{NativeSessionID: "n1", Text: req.Prompt}, nil
+}
+
+func newTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr, err := session.NewManager(session.Config{AllowedRoots: []string{t.TempDir()}, Logger: log}, harness.NewRegistry(echoHarness{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(mgr, Config{Token: testToken, Logger: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s)
+	t.Cleanup(func() { ts.Close(); mgr.Shutdown() })
+	return ts
+}
+
+func do(t *testing.T, ts *httptest.Server, method, path, body string, token string) (*http.Response, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&m)
+	return resp, m
+}
+
+func TestAuth(t *testing.T) {
+	ts := newTestServer(t)
+	if r, _ := do(t, ts, "GET", "/healthz", "", ""); r.StatusCode != 200 {
+		t.Fatalf("healthz = %d", r.StatusCode)
+	}
+	if r, _ := do(t, ts, "GET", "/v1/sessions", "", ""); r.StatusCode != 401 {
+		t.Fatalf("no token = %d", r.StatusCode)
+	}
+	if r, _ := do(t, ts, "GET", "/v1/sessions", "", "wrong"); r.StatusCode != 401 {
+		t.Fatalf("wrong token = %d", r.StatusCode)
+	}
+	r, _ := do(t, ts, "GET", "/v1/sessions", "", testToken)
+	if r.StatusCode != 200 {
+		t.Fatalf("good token = %d", r.StatusCode)
+	}
+	if r.Header.Get("X-Content-Type-Options") != "nosniff" || r.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("missing security headers")
+	}
+	if r, m := do(t, ts, "PUT", "/v1/sessions", "", testToken); r.StatusCode != 405 || m["error"] == nil {
+		t.Fatalf("PUT = %d %v, want 405 JSON error", r.StatusCode, m)
+	}
+	if r, m := do(t, ts, "GET", "/v1/nope", "", testToken); r.StatusCode != 404 || m["error"] == nil {
+		t.Fatalf("unknown path = %d %v, want 404 JSON error", r.StatusCode, m)
+	}
+}
+
+func TestSessionFlow(t *testing.T) {
+	ts := newTestServer(t)
+
+	r, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo"}`, testToken)
+	if r.StatusCode != 201 {
+		t.Fatalf("create = %d %v", r.StatusCode, m)
+	}
+	id := m["id"].(string)
+
+	r, m = do(t, ts, "POST", "/v1/sessions/"+id, `{"input":"hello"}`, testToken)
+	if r.StatusCode != 200 || m["status"] != "completed" || m["output"] != "hello" || m["session_id"] != id {
+		t.Fatalf("send input = %d %v", r.StatusCode, m)
+	}
+	for _, k := range []string{"exec_id", "result", "prompt"} {
+		if _, ok := m[k]; ok {
+			t.Fatalf("response must not contain %q: %v", k, m)
+		}
+	}
+	// Input goes only to an existing session id.
+	if r, _ := do(t, ts, "POST", "/v1/sessions/ses_missing", `{"input":"hi"}`, testToken); r.StatusCode != 404 {
+		t.Fatalf("unknown session = %d", r.StatusCode)
+	}
+	if r, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","input":"hi"}`, testToken); r.StatusCode != 400 ||
+		m["error"].(map[string]any)["message"] != `unknown field "input"` {
+		t.Fatalf("input on create = %d %v, want 400 unknown field", r.StatusCode, m)
+	}
+	if r, _ := do(t, ts, "POST", "/v1/sessions/"+id, `{"prompt":"hi"}`, testToken); r.StatusCode != 400 {
+		t.Fatalf("legacy prompt field = %d, want 400", r.StatusCode)
+	}
+	if r, _ := do(t, ts, "GET", "/v1/sessions/"+id+"/exec_123", "", testToken); r.StatusCode != 404 {
+		t.Fatalf("execution route still exists: %d", r.StatusCode)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	evReq, _ := http.NewRequestWithContext(ctx, "GET", ts.URL+"/v1/sessions/"+id+"/events", nil)
+	evReq.Header.Set("Authorization", "Bearer "+testToken)
+	if resp, err := http.DefaultClient.Do(evReq); err != nil || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("events route: %v", err)
+	} else {
+		resp.Body.Close()
+	}
+
+	_, m = do(t, ts, "GET", "/v1/sessions/"+id, "", testToken)
+	lr, _ := m["last_result"].(map[string]any)
+	if m["status"] != "idle" || lr == nil || lr["input"] != "hello" || lr["output"] != "hello" {
+		t.Fatalf("session = %v", m)
+	}
+
+	r, _ = do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","workdir":"/etc"}`, testToken)
+	if r.StatusCode != 400 {
+		t.Fatalf("workdir outside root = %d", r.StatusCode)
+	}
+	r, _ = do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","bogus":1}`, testToken)
+	if r.StatusCode != 400 {
+		t.Fatalf("unknown field = %d", r.StatusCode)
+	}
+	// The echo harness does not support MCP.
+	r, _ = do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","mcp_servers":{"x":{"url":"https://x.example/mcp"}}}`, testToken)
+	if r.StatusCode != 400 {
+		t.Fatalf("mcp on unsupported harness = %d", r.StatusCode)
+	}
+
+	if r, _ = do(t, ts, "DELETE", "/v1/sessions/"+id, "", testToken); r.StatusCode != 204 {
+		t.Fatalf("delete = %d", r.StatusCode)
+	}
+	if r, _ = do(t, ts, "GET", "/v1/sessions/"+id, "", testToken); r.StatusCode != 404 {
+		t.Fatalf("get deleted = %d", r.StatusCode)
+	}
+}
+
+func TestStreamInput(t *testing.T) {
+	ts := newTestServer(t)
+	_, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo"}`, testToken)
+	id := m["id"].(string)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/sessions/"+id, strings.NewReader(`{"input":"hi","mode":"stream"}`))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	var events []string
+	var last string
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		if e, ok := strings.CutPrefix(sc.Text(), "event: "); ok {
+			events = append(events, e)
+		}
+		if d, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+			last = d
+		}
+	}
+	if !strings.Contains(last, `"status":"completed"`) {
+		t.Fatalf("final status event = %s", last)
+	}
+	want := "session_status,status,text,status"
+	if got := strings.Join(events, ","); got != want {
+		t.Fatalf("events = %s, want %s", got, want)
+	}
+}
+
+func TestLimiter(t *testing.T) {
+	l := newLimiter(1, 2)
+	now := time.Now()
+	if !l.allow("a", now) || !l.allow("a", now) || l.allow("a", now) {
+		t.Fatal("burst not enforced")
+	}
+	if !l.allow("b", now) {
+		t.Fatal("keys must be independent")
+	}
+	if !l.allow("a", now.Add(1100*time.Millisecond)) {
+		t.Fatal("tokens not refilled")
+	}
+}

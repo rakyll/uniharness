@@ -1,0 +1,657 @@
+// Package session implements openh's session model: a long-lived
+// conversation with one harness, bound to a working directory. Clients send
+// inputs to a session one at a time; the resulting events can be observed by
+// any number of subscribers.
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rakyll/openh/internal/harness"
+)
+
+// Errors returned by the manager. The HTTP layer maps them onto status codes.
+var (
+	ErrNotFound        = errors.New("session not found")
+	ErrBusy            = errors.New("session is busy with another input")
+	ErrClosed          = errors.New("session is closed")
+	ErrTooManySessions = errors.New("too many sessions")
+	ErrNotRunning      = errors.New("session is not processing an input")
+	ErrInvalid         = errors.New("invalid request")
+)
+
+// Status of a session.
+type Status string
+
+const (
+	StatusIdle    Status = "idle"
+	StatusRunning Status = "running"
+	StatusClosed  Status = "closed"
+)
+
+// ResultStatus describes how far an input has been processed.
+type ResultStatus string
+
+const (
+	ResultRunning   ResultStatus = "running"
+	ResultCompleted ResultStatus = "completed"
+	ResultFailed    ResultStatus = "failed"
+	ResultCanceled  ResultStatus = "canceled"
+)
+
+// Lifecycle event types, in addition to the harness.EventType values.
+const (
+	// EventStatus reports progress on the current input; see StreamEvent.Status.
+	EventStatus harness.EventType = "status"
+	// EventSessionStatus reports a session state change (idle, running, closed).
+	EventSessionStatus harness.EventType = "session_status"
+)
+
+// Config controls manager behaviour.
+type Config struct {
+	// AllowedRoots lists directories under which session workdirs may live.
+	// Must contain at least one entry.
+	AllowedRoots []string
+	// AllowBypass permits the "bypass" permission mode.
+	AllowBypass bool
+	// AllowMCPStdio permits MCP servers that spawn local commands.
+	AllowMCPStdio bool
+	// MaxSessions caps the number of live sessions (0 = 100).
+	MaxSessions int
+	// IdleTTL closes sessions idle for longer than this (0 = 24h).
+	IdleTTL time.Duration
+	// InputTimeout bounds how long a harness may spend on one input (0 = 30m).
+	InputTimeout time.Duration
+	// EventBuffer is the number of past events retained per session for
+	// replay to late subscribers (0 = 10000).
+	EventBuffer int
+	Logger      *slog.Logger
+}
+
+// CreateOptions are the user-supplied parameters for a new session.
+type CreateOptions struct {
+	Harness        string
+	WorkDir        string
+	Model          string
+	PermissionMode string
+	MCPServers     map[string]harness.MCPServer
+}
+
+// Result is the outcome of one input sent to a session.
+type Result struct {
+	SessionID string         `json:"session_id"`
+	Status    ResultStatus   `json:"status"`
+	Input     string         `json:"input"`
+	Output    string         `json:"output,omitempty"`
+	Usage     *harness.Usage `json:"usage,omitempty"`
+	Error     string         `json:"error,omitempty"`
+	StartedAt time.Time      `json:"started_at"`
+	EndedAt   *time.Time     `json:"ended_at,omitempty"`
+}
+
+// Pending tracks an input while the harness processes it.
+type Pending struct {
+	s        *Session
+	res      *Result // guarded by s.mu
+	firstSeq int64
+	done     chan struct{}
+}
+
+// Done is closed when the harness has finished with the input.
+func (p *Pending) Done() <-chan struct{} { return p.done }
+
+// FirstSeq is the sequence number of the first event caused by the input.
+func (p *Pending) FirstSeq() int64 { return p.firstSeq }
+
+// Result returns a snapshot of the input's current result.
+func (p *Pending) Result() Result {
+	p.s.mu.Lock()
+	defer p.s.mu.Unlock()
+	return *p.res
+}
+
+// StreamEvent is an event in a session's event log.
+type StreamEvent struct {
+	Seq  int64     `json:"seq"`
+	Time time.Time `json:"time"`
+	// Status is set on "status" events, which report progress on the current
+	// input ("running" with the input in text, then "completed", "failed" or
+	// "canceled"), and on "session_status" events (idle, running, closed).
+	Status string `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
+	harness.Event
+}
+
+// Session is a conversation with a single harness.
+type Session struct {
+	mu sync.Mutex
+
+	id             string
+	h              harness.Harness
+	workDir        string
+	model          string
+	permissionMode harness.PermissionMode
+	mcpServers     map[string]harness.MCPServer
+	nativeID       string
+	status         Status
+	createdAt      time.Time
+	updatedAt      time.Time
+	last           *Result
+	cancel         context.CancelFunc
+
+	events  []StreamEvent
+	maxEv   int
+	nextSeq int64
+	subs    map[chan StreamEvent]struct{}
+}
+
+// Info is a JSON-friendly snapshot of a session.
+type Info struct {
+	ID             string                 `json:"id"`
+	Harness        string                 `json:"harness"`
+	WorkDir        string                 `json:"workdir"`
+	Model          string                 `json:"model,omitempty"`
+	PermissionMode harness.PermissionMode `json:"permission_mode"`
+	MCPServers     []string               `json:"mcp_servers,omitempty"`
+	Status         Status                 `json:"status"`
+	LastResult     *Result                `json:"last_result,omitempty"`
+	CreatedAt      time.Time              `json:"created_at"`
+	UpdatedAt      time.Time              `json:"updated_at"`
+}
+
+// ID returns the session id.
+func (s *Session) ID() string { return s.id }
+
+// Info returns a snapshot of the session.
+func (s *Session) Info() Info {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	in := Info{
+		ID: s.id, Harness: s.h.Name(), WorkDir: s.workDir, Model: s.model,
+		PermissionMode: s.permissionMode, Status: s.status,
+		CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+	}
+	if s.last != nil {
+		r := *s.last
+		in.LastResult = &r
+	}
+	// Only names are exposed: server configs may contain secrets.
+	for name := range s.mcpServers {
+		in.MCPServers = append(in.MCPServers, name)
+	}
+	sort.Strings(in.MCPServers)
+	return in
+}
+
+// Subscribe returns past events with Seq > after plus a channel receiving
+// future events. The channel is closed when the session closes or when the
+// subscriber falls too far behind; call cancel to unsubscribe.
+func (s *Session) Subscribe(after int64) (replay []StreamEvent, ch <-chan StreamEvent, cancel func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ev := range s.events {
+		if ev.Seq > after {
+			replay = append(replay, ev)
+		}
+	}
+	c := make(chan StreamEvent, 512)
+	if s.status == StatusClosed {
+		close(c)
+		return replay, c, func() {}
+	}
+	s.subs[c] = struct{}{}
+	var once sync.Once
+	return replay, c, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if _, ok := s.subs[c]; ok {
+				delete(s.subs, c)
+				close(c)
+			}
+		})
+	}
+}
+
+// publishLocked appends an event to the log and fans it out. s.mu must be held.
+func (s *Session) publishLocked(ev harness.Event) int64 {
+	return s.publishStatusLocked("", "", ev)
+}
+
+// setStatusLocked changes the session status and publishes a session_status
+// event when it actually changes. s.mu must be held.
+func (s *Session) setStatusLocked(st Status) int64 {
+	if s.status == st {
+		return 0
+	}
+	s.status = st
+	return s.publishStatusLocked(string(st), "", harness.Event{Type: EventSessionStatus})
+}
+
+// publishStatusLocked is publishLocked with a status attached. It returns
+// the event's sequence number.
+func (s *Session) publishStatusLocked(status, errMsg string, ev harness.Event) int64 {
+	s.nextSeq++
+	se := StreamEvent{Seq: s.nextSeq, Time: time.Now().UTC(), Status: status, Error: errMsg, Event: ev}
+	s.events = append(s.events, se)
+	if over := len(s.events) - s.maxEv; over > 0 {
+		s.events = append(s.events[:0:0], s.events[over:]...)
+	}
+	for c := range s.subs {
+		select {
+		case c <- se:
+		default:
+			// Slow consumer: disconnect it rather than block the harness.
+			// It can reconnect and resume from its last seq.
+			delete(s.subs, c)
+			close(c)
+		}
+	}
+	s.updatedAt = se.Time
+	return se.Seq
+}
+
+// Manager owns all sessions.
+type Manager struct {
+	cfg      Config
+	registry *harness.Registry
+	log      *slog.Logger
+
+	mu       sync.RWMutex
+	sessions map[string]*Session
+
+	baseCtx context.Context
+	stop    context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// NewManager validates cfg and starts the idle-session janitor.
+func NewManager(cfg Config, reg *harness.Registry) (*Manager, error) {
+	if len(cfg.AllowedRoots) == 0 {
+		return nil, errors.New("at least one allowed root is required")
+	}
+	roots := make([]string, 0, len(cfg.AllowedRoots))
+	for _, r := range cfg.AllowedRoots {
+		abs, err := filepath.Abs(r)
+		if err != nil {
+			return nil, err
+		}
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return nil, fmt.Errorf("allowed root %q: %w", r, err)
+		}
+		roots = append(roots, real)
+	}
+	cfg.AllowedRoots = roots
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = 100
+	}
+	if cfg.IdleTTL <= 0 {
+		cfg.IdleTTL = 24 * time.Hour
+	}
+	if cfg.InputTimeout <= 0 {
+		cfg.InputTimeout = 30 * time.Minute
+	}
+	if cfg.EventBuffer <= 0 {
+		cfg.EventBuffer = 10000
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	m := &Manager{cfg: cfg, registry: reg, log: cfg.Logger, sessions: make(map[string]*Session), baseCtx: ctx, stop: stop}
+	m.wg.Add(1)
+	go m.janitor()
+	return m, nil
+}
+
+// Registry exposes the harness registry.
+func (m *Manager) Registry() *harness.Registry { return m.registry }
+
+// AllowedRoots returns the resolved allowed roots.
+func (m *Manager) AllowedRoots() []string { return append([]string(nil), m.cfg.AllowedRoots...) }
+
+// Shutdown cancels all in-flight inputs and closes all sessions.
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	ss := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		ss = append(ss, s)
+	}
+	m.sessions = map[string]*Session{}
+	m.mu.Unlock()
+	for _, s := range ss {
+		closeSession(s)
+	}
+	m.stop()
+	m.wg.Wait()
+}
+
+// ResolveWorkDir validates a user-supplied directory against the allowed
+// roots. An empty dir selects the first allowed root.
+func (m *Manager) ResolveWorkDir(dir string) (string, error) {
+	if dir == "" {
+		return m.cfg.AllowedRoots[0], nil
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("%w: workdir must be an absolute path", ErrInvalid)
+	}
+	real, err := filepath.EvalSymlinks(filepath.Clean(dir))
+	if err != nil {
+		return "", fmt.Errorf("%w: workdir does not exist", ErrInvalid)
+	}
+	fi, err := os.Stat(real)
+	if err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("%w: workdir is not a directory", ErrInvalid)
+	}
+	for _, root := range m.cfg.AllowedRoots {
+		if within(root, real) {
+			return real, nil
+		}
+	}
+	return "", fmt.Errorf("%w: workdir is outside the allowed roots", ErrInvalid)
+}
+
+// within reports whether p equals root or lies beneath it. Both must be
+// cleaned absolute paths. Using filepath.Rel avoids prefix bugs such as
+// "/srv/app-evil" matching "/srv/app".
+func within(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// Create starts a new idle session.
+func (m *Manager) Create(opts CreateOptions) (*Session, error) {
+	h, err := m.registry.Get(opts.Harness)
+	if err != nil {
+		return nil, fmt.Errorf("%w: unknown harness %q", ErrInvalid, opts.Harness)
+	}
+	if _, err := h.Binary(); err != nil {
+		return nil, fmt.Errorf("%w: harness %q is not installed on this server", ErrInvalid, opts.Harness)
+	}
+	pm, err := harness.ParsePermissionMode(opts.PermissionMode)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if pm == harness.PermissionBypass && !m.cfg.AllowBypass {
+		return nil, fmt.Errorf("%w: permission_mode \"bypass\" is disabled on this server", ErrInvalid)
+	}
+	if err := validateToken("model", opts.Model, 128); err != nil {
+		return nil, err
+	}
+	if len(opts.MCPServers) > 0 && !h.Capabilities().MCP {
+		return nil, fmt.Errorf("%w: harness %q does not support per-session mcp_servers", ErrInvalid, h.Name())
+	}
+	mcp, err := harness.ValidateMCPServers(opts.MCPServers, m.cfg.AllowMCPStdio)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	wd, err := m.ResolveWorkDir(opts.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	s := &Session{
+		id: newID("ses_"), h: h, workDir: wd, model: opts.Model,
+		permissionMode: pm, mcpServers: mcp, status: StatusIdle,
+		createdAt: now, updatedAt: now, maxEv: m.cfg.EventBuffer, subs: map[chan StreamEvent]struct{}{},
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.sessions) >= m.cfg.MaxSessions {
+		return nil, ErrTooManySessions
+	}
+	m.sessions[s.id] = s
+	m.log.Info("session created", "session", s.id, "harness", h.Name(), "workdir", wd)
+	return s, nil
+}
+
+// validateToken checks identifier-like values that end up as CLI arguments.
+// They are passed without a shell, but we still reject anything that could
+// be confused for a flag or contains control characters.
+func validateToken(field, v string, max int) error {
+	if v == "" {
+		return nil
+	}
+	if len(v) > max {
+		return fmt.Errorf("%w: %s too long", ErrInvalid, field)
+	}
+	if strings.HasPrefix(v, "-") {
+		return fmt.Errorf("%w: %s must not start with '-'", ErrInvalid, field)
+	}
+	for _, r := range v {
+		ok := r == '-' || r == '_' || r == '.' || r == ':' || r == '/' || r == '@' || r == '[' || r == ']' ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !ok {
+			return fmt.Errorf("%w: %s contains invalid characters", ErrInvalid, field)
+		}
+	}
+	return nil
+}
+
+// Get returns a session by id.
+func (m *Manager) Get(id string) (*Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.sessions[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return s, nil
+}
+
+// List returns snapshots of all sessions, newest first.
+func (m *Manager) List() []Info {
+	m.mu.RLock()
+	out := make([]Info, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		out = append(out, s.Info())
+	}
+	m.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out
+}
+
+// Delete cancels any in-flight input and removes the session.
+func (m *Manager) Delete(id string) error {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	delete(m.sessions, id)
+	m.mu.Unlock()
+	if !ok {
+		return ErrNotFound
+	}
+	closeSession(s)
+	m.log.Info("session deleted", "session", id)
+	return nil
+}
+
+func closeSession(s *Session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status == StatusClosed {
+		return
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.setStatusLocked(StatusClosed)
+	for c := range s.subs {
+		close(c)
+	}
+	s.subs = map[chan StreamEvent]struct{}{}
+}
+
+// MaxInputBytes bounds input size.
+const MaxInputBytes = 1 << 20
+
+// ValidateInput checks an input before it is sent to a harness.
+func ValidateInput(input string) error {
+	if strings.TrimSpace(input) == "" {
+		return fmt.Errorf("%w: input is required", ErrInvalid)
+	}
+	if len(input) > MaxInputBytes {
+		return fmt.Errorf("%w: input too large", ErrInvalid)
+	}
+	if strings.ContainsRune(input, 0) {
+		return fmt.Errorf("%w: input contains NUL byte", ErrInvalid)
+	}
+	return nil
+}
+
+// Send hands an input to the session's harness and returns immediately. Use
+// Pending.Done to wait for the harness to finish.
+func (m *Manager) Send(id, input string) (*Pending, error) {
+	if err := ValidateInput(input); err != nil {
+		return nil, err
+	}
+	s, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	switch s.status {
+	case StatusClosed:
+		s.mu.Unlock()
+		return nil, ErrClosed
+	case StatusRunning:
+		s.mu.Unlock()
+		return nil, ErrBusy
+	}
+	ctx, cancel := context.WithTimeout(m.baseCtx, m.cfg.InputTimeout)
+	res := &Result{SessionID: s.id, Status: ResultRunning, Input: input, StartedAt: time.Now().UTC()}
+	p := &Pending{s: s, res: res, done: make(chan struct{})}
+	req := harness.Request{
+		Prompt: input, WorkDir: s.workDir, Model: s.model, PermissionMode: s.permissionMode,
+		NativeSessionID: s.nativeID, MCPServers: s.mcpServers,
+	}
+	s.last = res
+	s.cancel = cancel
+	p.firstSeq = s.setStatusLocked(StatusRunning)
+	s.publishStatusLocked(string(ResultRunning), "", harness.Event{Type: EventStatus, Text: input})
+	s.mu.Unlock()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer cancel()
+		m.run(ctx, p, req)
+	}()
+	return p, nil
+}
+
+func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
+	s := p.s
+	emit := func(ev harness.Event) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if ev.Type == harness.EventSession {
+			// Native session ids are an internal detail used for resuming.
+			if ev.NativeID != "" {
+				s.nativeID = ev.NativeID
+			}
+			return
+		}
+		s.publishLocked(ev)
+	}
+	out, err := s.h.Run(ctx, req, emit)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer close(p.done)
+	if out.NativeSessionID != "" {
+		s.nativeID = out.NativeSessionID
+	}
+	res := p.res
+	now := time.Now().UTC()
+	res.EndedAt = &now
+	res.Usage = out.Usage
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		res.Status, res.Error = ResultCanceled, "canceled"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		res.Status, res.Error = ResultFailed, "timed out"
+	case err != nil:
+		res.Status, res.Error = ResultFailed, err.Error()
+		m.log.Warn("harness failed", "session", s.id, "err", err)
+	case out.IsError:
+		res.Status, res.Error, res.Output = ResultFailed, "harness reported an error", out.Text
+	default:
+		res.Status, res.Output = ResultCompleted, out.Text
+	}
+	s.publishStatusLocked(string(res.Status), res.Error, harness.Event{Type: EventStatus, Text: res.Output, Usage: res.Usage})
+	if s.status != StatusClosed {
+		s.setStatusLocked(StatusIdle)
+	}
+	s.cancel = nil
+}
+
+// Cancel interrupts the input the session is currently processing.
+func (m *Manager) Cancel(id string) error {
+	s, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status != StatusRunning || s.cancel == nil {
+		return ErrNotRunning
+	}
+	s.cancel()
+	return nil
+}
+
+func (m *Manager) janitor() {
+	defer m.wg.Done()
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-m.baseCtx.Done():
+			return
+		case <-tick.C:
+			m.reapIdle(time.Now())
+		}
+	}
+}
+
+func (m *Manager) reapIdle(now time.Time) {
+	var stale []string
+	m.mu.RLock()
+	for id, s := range m.sessions {
+		s.mu.Lock()
+		if s.status == StatusIdle && now.Sub(s.updatedAt) > m.cfg.IdleTTL {
+			stale = append(stale, id)
+		}
+		s.mu.Unlock()
+	}
+	m.mu.RUnlock()
+	for _, id := range stale {
+		_ = m.Delete(id)
+		m.log.Info("session expired", "session", id)
+	}
+}
+
+func newID(prefix string) string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return prefix + hex.EncodeToString(b[:])
+}

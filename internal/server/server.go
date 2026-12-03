@@ -1,0 +1,363 @@
+// Package server exposes openh's session-based HTTP API.
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/openh/internal/session"
+)
+
+// Version is reported by the health endpoint.
+var Version = "0.1.0-dev"
+
+const maxBodyBytes = 2 << 20 // inputs are capped at 1 MiB; leave headroom for JSON
+
+// Config configures the HTTP server.
+type Config struct {
+	// Token is the required bearer token. Must be non-empty.
+	Token string
+	// RateLimit is requests/second allowed per client IP (burst = 2x, min 10).
+	RateLimit float64
+	Logger    *slog.Logger
+}
+
+// Server is the openh HTTP API.
+type Server struct {
+	mgr     *session.Manager
+	token   string
+	log     *slog.Logger
+	limiter *limiter
+	handler http.Handler
+}
+
+// New builds the API handler.
+func New(mgr *session.Manager, cfg Config) (*Server, error) {
+	if cfg.Token == "" {
+		return nil, errors.New("server: a bearer token is required")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	burst := max(10, int(cfg.RateLimit*2))
+	s := &Server{mgr: mgr, token: cfg.Token, log: cfg.Logger, limiter: newLimiter(cfg.RateLimit, burst)}
+
+	api := http.NewServeMux()
+	api.HandleFunc("GET /v1/harnesses", s.listHarnesses)
+	api.HandleFunc("POST /v1/sessions", s.createSession)
+	api.HandleFunc("GET /v1/sessions", s.listSessions)
+	api.HandleFunc("GET /v1/sessions/{id}", s.getSession)
+	api.HandleFunc("DELETE /v1/sessions/{id}", s.deleteSession)
+	api.HandleFunc("POST /v1/sessions/{id}", s.sendInput)
+	api.HandleFunc("POST /v1/sessions/{id}/cancel", s.cancelInput)
+	api.HandleFunc("GET /v1/sessions/{id}/events", s.streamEvents)
+
+	root := http.NewServeMux()
+	root.HandleFunc("GET /healthz", s.health) // unauthenticated liveness probe
+	root.Handle("/v1/", s.auth(api))
+	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "not found")
+	})
+
+	s.handler = s.recoverer(s.logRequests(securityHeaders(s.rateLimit(jsonErrors(root)))))
+	return s, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
+
+// ---- handlers ---------------------------------------------------------------
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": Version})
+}
+
+type harnessInfo struct {
+	Name         string               `json:"name"`
+	DisplayName  string               `json:"display_name"`
+	Available    bool                 `json:"available"`
+	Binary       string               `json:"binary,omitempty"`
+	Capabilities harness.Capabilities `json:"capabilities"`
+}
+
+func (s *Server) listHarnesses(w http.ResponseWriter, r *http.Request) {
+	var out []harnessInfo
+	for _, h := range s.mgr.Registry().List() {
+		hi := harnessInfo{Name: h.Name(), DisplayName: h.DisplayName(), Capabilities: h.Capabilities()}
+		if bin, err := h.Binary(); err == nil {
+			hi.Available, hi.Binary = true, bin
+		}
+		out = append(out, hi)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"harnesses": out})
+}
+
+type createSessionRequest struct {
+	Harness        string                       `json:"harness"`
+	WorkDir        string                       `json:"workdir"`
+	Model          string                       `json:"model"`
+	PermissionMode string                       `json:"permission_mode"`
+	MCPServers     map[string]harness.MCPServer `json:"mcp_servers"`
+}
+
+func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
+	var req createSessionRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	sess, err := s.mgr.Create(session.CreateOptions{
+		Harness: req.Harness, WorkDir: req.WorkDir, Model: req.Model,
+		PermissionMode: req.PermissionMode,
+		MCPServers:     req.MCPServers,
+	})
+	if err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	w.Header().Set("Location", "/v1/sessions/"+sess.ID())
+	writeJSON(w, http.StatusCreated, sess.Info())
+}
+
+func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.mgr.List()})
+}
+
+func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.mgr.Get(r.PathValue("id"))
+	if err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess.Info())
+}
+
+func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
+	if err := s.mgr.Delete(r.PathValue("id")); err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type sendInputRequest struct {
+	Input string `json:"input"`
+	// Mode selects how the response is delivered:
+	//   "default" (or empty) block until the harness is done and return the result
+	//   "async"   return 202 immediately; poll the session or watch /events
+	//   "stream"  respond with a Server-Sent Events stream until the harness is done
+	Mode string `json:"mode"`
+}
+
+func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
+	var req sendInputRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	switch req.Mode {
+	case "", "default", "async", "stream":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", `mode must be "default", "async" or "stream"`)
+		return
+	}
+	id := r.PathValue("id")
+	sess, err := s.mgr.Get(id)
+	if err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	p, err := s.mgr.Send(id, req.Input)
+	if err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	w.Header().Set("Location", "/v1/sessions/"+id)
+	switch req.Mode {
+	case "async":
+		writeJSON(w, http.StatusAccepted, p.Result())
+	case "stream":
+		s.streamInput(w, r, sess, p)
+	default:
+		select {
+		case <-p.Done():
+		case <-r.Context().Done():
+			// Client went away; the harness keeps going. The outcome shows up
+			// as last_result on the session and in /events.
+			return
+		}
+		writeJSON(w, http.StatusOK, p.Result())
+	}
+}
+
+func (s *Server) cancelInput(w http.ResponseWriter, r *http.Request) {
+	if err := s.mgr.Cancel(r.PathValue("id")); err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "canceling"})
+}
+
+// ---- SSE ----------------------------------------------------------------------
+
+// streamEvents streams the session's event log as Server-Sent Events.
+// Resume with ?after=SEQ or the standard Last-Event-ID header.
+func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.mgr.Get(r.PathValue("id"))
+	if err != nil {
+		s.writeSessionError(w, err)
+		return
+	}
+	after := int64(0)
+	if v := r.URL.Query().Get("after"); v != "" {
+		after, err = strconv.ParseInt(v, 10, 64)
+	} else if v := r.Header.Get("Last-Event-ID"); v != "" {
+		after, err = strconv.ParseInt(v, 10, 64)
+	}
+	if err != nil || after < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "after must be a non-negative integer")
+		return
+	}
+	s.sse(w, r, sess, after, func(ev session.StreamEvent) (send, stop bool) { return true, false })
+}
+
+// streamInput streams the events caused by one input, from the moment it was
+// accepted until the harness is done with it. A session handles one input
+// at a time, so every event in that range belongs to this input.
+func (s *Server) streamInput(w http.ResponseWriter, r *http.Request, sess *session.Session, p *session.Pending) {
+	s.sse(w, r, sess, p.FirstSeq()-1, func(ev session.StreamEvent) (send, stop bool) {
+		if ev.Type == session.EventSessionStatus && ev.Status == string(session.StatusClosed) {
+			return true, true
+		}
+		return true, ev.Type == session.EventStatus && ev.Status != string(session.ResultRunning)
+	})
+}
+
+func (s *Server) sse(w http.ResponseWriter, r *http.Request, sess *session.Session, after int64,
+	filter func(session.StreamEvent) (send, stop bool)) {
+	rc := http.NewResponseController(w)
+	replay, ch, cancel := sess.Subscribe(after)
+	defer cancel()
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_ = rc.Flush()
+
+	write := func(ev session.StreamEvent) (stop bool, err error) {
+		send, stop := filter(ev)
+		if !send {
+			return stop, nil
+		}
+		data, err := json.Marshal(ev)
+		if err != nil {
+			return true, err
+		}
+		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, data); err != nil {
+			return true, err
+		}
+		return stop, rc.Flush()
+	}
+
+	for _, ev := range replay {
+		if stop, err := write(ev); stop || err != nil {
+			return
+		}
+	}
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-heartbeat.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			if rc.Flush() != nil {
+				return
+			}
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if stop, err := write(ev); stop || err != nil {
+				return
+			}
+		}
+	}
+}
+
+// ---- helpers -----------------------------------------------------------------
+
+type apiError struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	var e apiError
+	e.Error.Code, e.Error.Message = code, msg
+	writeJSON(w, status, e)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
+			return false
+		}
+		if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+			writeError(w, http.StatusBadRequest, "invalid_request", "unknown field "+field)
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
+		return false
+	}
+	if dec.More() {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
+		return false
+	}
+	return true
+}
+
+func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, session.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "session not found")
+	case errors.Is(err, session.ErrBusy):
+		writeError(w, http.StatusConflict, "busy", err.Error())
+	case errors.Is(err, session.ErrClosed):
+		writeError(w, http.StatusGone, "closed", err.Error())
+	case errors.Is(err, session.ErrNotRunning):
+		writeError(w, http.StatusConflict, "not_running", err.Error())
+	case errors.Is(err, session.ErrTooManySessions):
+		writeError(w, http.StatusServiceUnavailable, "too_many_sessions", err.Error())
+	case errors.Is(err, session.ErrInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	default:
+		s.log.Error("unexpected error", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+	}
+}

@@ -1,0 +1,134 @@
+package harness
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+// maxLineBytes bounds a single JSON line emitted by a harness. Tool results
+// can be large, so this is generous.
+const maxLineBytes = 16 << 20
+
+// stderrTailBytes is how much trailing stderr we keep for error reporting.
+const stderrTailBytes = 4 << 10
+
+// lineParser converts harness stdout lines into normalized events and keeps
+// the state needed to build the final Result.
+type lineParser interface {
+	parseLine(line []byte) []Event
+	result() Result
+}
+
+// command describes a single subprocess invocation. Binaries are always
+// resolved by the adapter (never taken from API input) and arguments are
+// passed directly to execve without a shell, so prompt text cannot be
+// interpreted as shell syntax.
+type command struct {
+	bin   string
+	args  []string
+	dir   string
+	stdin string
+}
+
+// runCommand executes cmd, streams parsed events to emit and returns the
+// result. Cancelling ctx interrupts the harness (SIGINT, then SIGKILL).
+func runCommand(ctx context.Context, c command, p lineParser, emit func(Event)) (Result, error) {
+	cmd := exec.CommandContext(ctx, c.bin, c.args...)
+	cmd.Dir = c.dir
+	cmd.Env = os.Environ()
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return interruptProcess(cmd) }
+	cmd.WaitDelay = 10 * time.Second
+
+	if c.stdin != "" {
+		cmd.Stdin = strings.NewReader(c.stdin)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return Result{}, err
+	}
+	stderr := &tailBuffer{max: stderrTailBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return Result{}, fmt.Errorf("starting %s: %w", c.bin, err)
+	}
+
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue // ignore non-JSON noise (banners, warnings)
+		}
+		for _, ev := range p.parseLine(line) {
+			emit(ev)
+		}
+	}
+	scanErr := sc.Err()
+	if scanErr != nil {
+		// Drain so the child does not block on a full pipe.
+		_, _ = io.Copy(io.Discard, stdout)
+	}
+	waitErr := cmd.Wait()
+	res := p.result()
+
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	if scanErr != nil {
+		return res, fmt.Errorf("reading harness output: %w", scanErr)
+	}
+	if waitErr != nil {
+		var ee *exec.ExitError
+		if errors.As(waitErr, &ee) {
+			// The CLI's own stderr is the most useful diagnostic (e.g. "not
+			// logged in"). The API is only reachable by the authenticated
+			// operator of this machine, so surfacing a bounded tail is OK.
+			return res, fmt.Errorf("%s exited with code %d: %s", c.bin, ee.ExitCode(), strings.TrimSpace(stderr.String()))
+		}
+		return res, waitErr
+	}
+	return res, nil
+}
+
+// tailBuffer is an io.Writer that keeps only the last max bytes written.
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if over := len(t.buf) - t.max; over > 0 {
+		t.buf = append(t.buf[:0:0], t.buf[over:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
+// lookBinary resolves the executable for a harness: an explicit override
+// path (from server configuration) wins, otherwise PATH lookup of name.
+func lookBinary(override, name string) (string, error) {
+	if override != "" {
+		return exec.LookPath(override)
+	}
+	return exec.LookPath(name)
+}
