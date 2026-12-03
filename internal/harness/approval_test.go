@@ -74,6 +74,7 @@ func fakeACP() {
 		out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update",
 			"params": map[string]any{"sessionId": "acp-sess", "update": update}})
 	}
+	mode := ""
 	for in.Scan() {
 		var m struct {
 			ID     json.RawMessage `json:"id"`
@@ -90,7 +91,15 @@ func fakeACP() {
 			reply(m.ID, map[string]any{"sessionId": "acp-sess"})
 		case "session/resume":
 			reply(m.ID, map[string]any{})
+		case "session/set_mode":
+			var p struct {
+				ModeID string `json:"modeId"`
+			}
+			_ = json.Unmarshal(m.Params, &p)
+			mode = p.ModeID
+			reply(m.ID, map[string]any{})
 		case "session/prompt":
+			notify(map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "pondering"}})
 			notify(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "run_command", "title": "echo hi", "status": "pending"})
 			out.Encode(map[string]any{"jsonrpc": "2.0", "id": "p1", "method": "session/request_permission", "params": map[string]any{
 				"sessionId": "acp-sess",
@@ -111,8 +120,12 @@ func fakeACP() {
 			}
 			_ = json.Unmarshal(in.Bytes(), &r)
 			notify(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
+			text := r.ID + ":" + r.Result.Outcome.OptionID
+			if mode != "" {
+				text = mode + "|" + text
+			}
 			notify(map[string]any{"sessionUpdate": "agent_message_chunk",
-				"content": map[string]any{"type": "text", "text": r.ID + ":" + r.Result.Outcome.OptionID}})
+				"content": map[string]any{"type": "text", "text": text}})
 			reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}})
 		}
 	}
@@ -202,5 +215,35 @@ func TestAskModeDeniesWhenCanceled(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("canceled ask-mode run did not stop")
+	}
+}
+
+func TestACPPlanMode(t *testing.T) {
+	// Non-ask modes still run over ACP: the session mode is set first,
+	// thinking is streamed, and permission requests are denied.
+	t.Setenv("OPENH_FAKE", "acp")
+	a := &Antigravity{Path: os.Args[0]}
+	var evs []Event
+	req := Request{Prompt: "say hi", WorkDir: t.TempDir(), PermissionMode: PermissionPlan}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := a.Run(ctx, req, func(e Event) { evs = append(evs, e) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Text != "plan|p1:no" {
+		t.Fatalf("result = %q, want plan|p1:no", res.Text)
+	}
+	var thinking, tool string
+	for _, e := range evs {
+		switch e.Type {
+		case EventThinking:
+			thinking += e.Text
+		case EventToolUse:
+			tool = e.Tool + " " + e.Text
+		}
+	}
+	if thinking != "pondering" || tool != "run_command echo hi" {
+		t.Fatalf("thinking = %q, tool = %q", thinking, tool)
 	}
 }

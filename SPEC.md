@@ -330,10 +330,15 @@ How each agent implements them:
 
 | openh | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| `plan` | `--permission-mode plan` | `--sandbox read-only` | `--mode plan` |
-| `accept_edits` | `--permission-mode acceptEdits` | `--full-auto` | `--mode accept-edits` |
-| `ask` | `--input-format stream-json --permission-prompt-tool stdio` | not supported | `agy acp` (Agent Client Protocol) |
-| `bypass` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
+| `plan` | `--permission-mode plan` | `--sandbox read-only` | ACP mode `plan` |
+| `accept_edits` | `--permission-mode acceptEdits` | `--full-auto` | ACP mode `accept-edits` |
+| `ask` | `--input-format stream-json --permission-prompt-tool stdio` | not supported | ACP mode `default` |
+| `bypass` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `agy acp --dangerously-skip-permissions` |
+
+Antigravity always runs as `agy acp` (Agent Client Protocol), which streams
+its thinking. Outside `ask` mode, permission requests are denied. Claude Code
+runs with `--thinking-display summarized`. Some providers (e.g. Vertex AI)
+still send no thinking text, so no `thinking` events appear.
 
 ## Permissions
 

@@ -29,7 +29,9 @@ func (c *Claude) Binary() (string, error)    { return lookBinary(c.Path, "claude
 func (c *Claude) Capabilities() Capabilities { return Capabilities{MCP: true, Approvals: true} }
 
 func (c *Claude) args(req Request) []string {
-	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
+	// Claude Code omits thinking text in non-interactive runs unless the
+	// display is set explicitly. Some providers still return it empty.
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "summarized"}
 	if req.NativeSessionID != "" {
 		args = append(args, "--resume", req.NativeSessionID)
 	}
@@ -212,7 +214,9 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 				p.texts = append(p.texts, c.Text)
 				out = append(out, Event{Type: EventText, Text: c.Text, Raw: raw})
 			case "thinking":
-				out = append(out, Event{Type: EventThinking, Text: c.Thinking, Raw: raw})
+				if c.Thinking != "" { // empty when the provider redacts it
+					out = append(out, Event{Type: EventThinking, Text: c.Thinking, Raw: raw})
+				}
 			case "tool_use":
 				out = append(out, Event{Type: EventToolUse, Tool: c.Name, Text: toolSummary(c.Input), Raw: raw})
 			}

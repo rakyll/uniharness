@@ -27,7 +27,7 @@ func TestClaudeParser(t *testing.T) {
 	p := &claudeParser{}
 	evs := feed(p, `
 {"type":"system","subtype":"init","session_id":"abc-123","tools":[]}
-{"type":"assistant","session_id":"abc-123","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Let me look."},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"assistant","session_id":"abc-123","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"thinking","thinking":"","signature":"redacted"},{"type":"text","text":"Let me look."},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}
 {"type":"user","session_id":"abc-123","message":{"content":[{"type":"tool_result","content":"a.go"}]}}
 {"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"abc-123","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":3}}
 `)
@@ -73,28 +73,6 @@ func TestCodexParserFailure(t *testing.T) {
 	}
 }
 
-func TestAntigravityParser(t *testing.T) {
-	// Captured from `agy --print=... --output-format stream-json`.
-	p := &agyParser{}
-	evs := feed(p, `
-{"event":"init","conversation_id":"9cef9e04","init":{"cwd":"/tmp","tools":["run_command"],"permission_mode":"request-review"}}
-{"event":"step_update","step_update":{"conversation_id":"9cef9e04","step_index":0,"state":"DONE","step_type":"user_input"}}
-{"event":"step_update","step_update":{"conversation_id":"9cef9e04","step_index":1,"state":"ACTIVE","step_type":"run_command"}}
-{"event":"step_update","step_update":{"conversation_id":"9cef9e04","step_index":1,"state":"DONE","step_type":"run_command"}}
-{"event":"step_update","step_update":{"conversation_id":"9cef9e04","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"hi"}}
-{"event":"step_update","step_update":{"conversation_id":"9cef9e04","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":14914,"output_tokens":24}}}
-{"event":"result","result":{"conversation_id":"9cef9e04","status":"SUCCESS","response":"hi\n","num_turns":1,"usage":{"input_tokens":14914,"output_tokens":24,"total_tokens":14938}}}
-`)
-	want := []EventType{EventSession, EventToolUse, EventToolDone, EventText, EventText, EventResult}
-	if got := types(evs); !slices.Equal(got, want) {
-		t.Fatalf("events = %v, want %v", got, want)
-	}
-	r := p.result()
-	if r.NativeSessionID != "9cef9e04" || r.Text != "hi" || r.IsError || r.Usage.TotalTokens != 14938 {
-		t.Fatalf("result = %+v", r)
-	}
-}
-
 func TestArgs(t *testing.T) {
 	req := Request{Prompt: "--evil prompt", WorkDir: "/w", Model: "m1", PermissionMode: PermissionAcceptEdits, NativeSessionID: "sid"}
 
@@ -119,13 +97,13 @@ func TestArgs(t *testing.T) {
 		t.Errorf("codex: missing --full-auto in %v", x)
 	}
 
-	a := (&Antigravity{}).args(req)
-	if a[0] != "--print="+req.Prompt {
-		t.Errorf("agy: prompt must be bound to --print=, got %v", a)
-	}
-	for _, want := range []string{"--conversation", "sid", "--mode", "accept-edits"} {
-		if !slices.Contains(a, want) {
-			t.Errorf("agy args %v missing %q", a, want)
+	for mode, want := range map[PermissionMode]string{PermissionPlan: "plan", PermissionAcceptEdits: "accept-edits", PermissionAsk: "", PermissionBypass: ""} {
+		a, m := (&Antigravity{}).args(Request{Prompt: req.Prompt, PermissionMode: mode})
+		if a[0] != "acp" || slices.Contains(a, req.Prompt) || m != want {
+			t.Errorf("agy %s: args %v mode %q, want acp and mode %q", mode, a, m, want)
+		}
+		if bypass := slices.Contains(a, "--dangerously-skip-permissions"); bypass != (mode == PermissionBypass) {
+			t.Errorf("agy %s: args %v", mode, a)
 		}
 	}
 }
@@ -142,24 +120,6 @@ func TestParsePermissionMode(t *testing.T) {
 func TestDefaultPermissionModeRemoved(t *testing.T) {
 	if _, err := ParsePermissionMode("default"); err == nil {
 		t.Fatal(`"default" must no longer be a valid permission_mode`)
-	}
-}
-
-func TestAgyToolStep(t *testing.T) {
-	p := &agyParser{}
-	evs := feed(p, `
-{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status","Cwd":"/w"}}}}
-{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command"}}
-`)
-	want := []EventType{EventSession, EventToolUse, EventToolDone}
-	if got := types(evs); !slices.Equal(got, want) {
-		t.Fatalf("events = %v, want %v", got, want)
-	}
-	if e := evs[1]; e.Tool != "run_command" || e.Text != "git status" {
-		t.Errorf("tool_use = %q %q", e.Tool, e.Text)
-	}
-	if e := evs[2]; e.Tool != "run_command" {
-		t.Errorf("tool_result tool = %q", e.Tool)
 	}
 }
 

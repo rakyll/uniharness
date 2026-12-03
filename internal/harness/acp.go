@@ -11,13 +11,16 @@ import (
 // line. openh acts as the client. One instance handles one input:
 //
 //	initialize → session/new (or session/resume → session/load) →
-//	[session/set_model] → session/prompt → close stdin
+//	[session/set_mode] → [session/set_model] → session/prompt → close stdin
 //
 // The agent's session/request_permission calls are answered through
-// Request.Approve, which is what makes permission_mode "ask" work.
+// Request.Approve, which is what makes permission_mode "ask" work. Without
+// an Approve callback they are denied.
 type acpParser struct {
 	req      Request
 	nativeID string // ACP session id
+	mode     string // ACP session mode to set before prompting, if any
+	modeSet  bool
 	ctx      context.Context
 	in       *stdinWriter
 
@@ -150,6 +153,10 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 		p.nativeID = r.SessionID
 		p.startPrompt()
 		return []Event{{Type: EventSession, NativeID: r.SessionID, Raw: raw}}
+	case "session/set_mode":
+		// Best effort, like set_model.
+		p.modeSet = true
+		p.startPrompt()
 	case "session/set_model":
 		// Best effort: an unknown model leaves the agent's default in place.
 		p.sendPrompt()
@@ -180,6 +187,10 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 }
 
 func (p *acpParser) startPrompt() {
+	if p.mode != "" && !p.modeSet {
+		p.call("session/set_mode", map[string]any{"sessionId": p.nativeID, "modeId": p.mode})
+		return
+	}
 	if p.req.Model != "" {
 		p.call("session/set_model", map[string]any{"sessionId": p.nativeID, "modelId": p.req.Model})
 		return
@@ -253,7 +264,7 @@ func (p *acpParser) handleUpdate(params, raw json.RawMessage) []Event {
 }
 
 func (p *acpParser) handleAgentRequest(m acpMessage) {
-	if m.Method != "session/request_permission" || p.req.Approve == nil {
+	if m.Method != "session/request_permission" {
 		p.replyError(m.ID, -32601, "method not supported by openh: "+m.Method)
 		return
 	}
@@ -279,7 +290,10 @@ func (p *acpParser) handleAgentRequest(m acpMessage) {
 		return ""
 	}
 	go func() {
-		d := p.req.Approve(p.ctx, PermissionRequest{Tool: r.ToolCall.tool(), Title: r.ToolCall.Title, Input: r.ToolCall.RawInput})
+		var d PermissionDecision // deny unless asked and allowed
+		if p.req.Approve != nil {
+			d = p.req.Approve(p.ctx, PermissionRequest{Tool: r.ToolCall.tool(), Title: r.ToolCall.Title, Input: r.ToolCall.RawInput})
+		}
 		option := pick("reject_once", "reject_always")
 		if d.Allow {
 			option = pick("allow_once", "allow_always")
