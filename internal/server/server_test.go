@@ -340,7 +340,7 @@ func TestPermissionAPI(t *testing.T) {
 	if pending == nil || pending["tool"] != "Bash" || pending["title"] != "make deploy" {
 		t.Fatalf("pending = %v", pending)
 	}
-	id := pending["request_id"].(string)
+	id := pending["id"].(string)
 
 	for _, bad := range []string{
 		`{"request_id":"` + id + `","decision":"maybe"}`,

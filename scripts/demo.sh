@@ -171,7 +171,7 @@ if [ "$APPROVALS" = True ]; then
 	for _ in $(seq 600); do
 		REQ=$(curl -sS "$BASE/v1/sessions/demo-approvals" | python3 -c '
 import sys, json
-d = json.load(sys.stdin); print((d.get("pending_permissions") or [{}])[0].get("request_id", "") if d["status"] == "running" else "-")')
+d = json.load(sys.stdin); print((d.get("pending_permissions") or [{}])[0].get("id", "") if d["status"] == "running" else "-")')
 		[ -n "$REQ" ] && break
 		sleep 0.5
 	done

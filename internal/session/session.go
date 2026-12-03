@@ -837,7 +837,7 @@ func newUUID() string {
 
 // PermissionInfo describes a permission request waiting for an answer.
 type PermissionInfo struct {
-	RequestID string          `json:"request_id"`
+	RequestID string          `json:"id"`
 	Tool      string          `json:"tool"`
 	Title     string          `json:"title,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`

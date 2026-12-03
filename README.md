@@ -189,7 +189,7 @@ input is running.
 | `env` | Names of the session's environment variables (values are never returned) |
 | `status` | `idle`, `running` or `closed` |
 | `last_result` | Result of the most recent input |
-| `pending_permissions` | Permission requests waiting for an answer (`permission_mode: "ask"`): `request_id`, `tool`, `title`, `input`, `created_at` |
+| `pending_permissions` | Permission requests waiting for an answer (`permission_mode: "ask"`): `id`, `tool`, `title`, `input`, `created_at` |
 | `created_at`, `updated_at` | RFC 3339 timestamps |
 
 ### Environment variables
