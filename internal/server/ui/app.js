@@ -82,10 +82,16 @@ function saveSessions(list) {
   renderSessions();
 }
 
+// New sessions go to the top; existing ones keep their place in the list.
 function rememberSession(entry) {
   const list = knownSessions();
-  const old = list.find((x) => x.id === entry.id) || {};
-  saveSessions([{ ...old, ...entry }, ...list.filter((x) => x.id !== entry.id)]);
+  const i = list.findIndex((x) => x.id === entry.id);
+  if (i >= 0) {
+    list[i] = { ...list[i], ...entry };
+    saveSessions(list);
+  } else {
+    saveSessions([entry, ...list]);
+  }
 }
 
 function forgetSession(id) {
@@ -396,8 +402,8 @@ function renderStatus(e) {
 function renderPermission(e) {
   const card = el("div", "permission");
   card.appendChild(el("div", "title", `Allow ${e.tool || "tool"}?`));
-  if (e.text) card.appendChild(el("div", "", e.text));
-  if (e.input) card.appendChild(el("pre", "", JSON.stringify(e.input, null, 2)));
+  const summary = e.text || summarizeInput(e.input);
+  if (summary) card.appendChild(el("code", "summary", summary));
   const actions = el("div", "actions");
   const allow = el("button", "primary", "Allow");
   const deny = el("button", "", "Deny");
@@ -408,6 +414,16 @@ function renderPermission(e) {
   card.appendChild(actions);
   state.permissions.set(e.id, card);
   append(card);
+}
+
+// summarizeInput picks the human-readable part of a tool's arguments (the
+// command, file or URL) instead of showing the raw JSON.
+function summarizeInput(input) {
+  if (!input || typeof input !== "object") return "";
+  for (const key of ["command", "CommandLine", "cmd", "file_path", "path", "url", "pattern", "query", "description"]) {
+    if (typeof input[key] === "string" && input[key].trim()) return input[key];
+  }
+  return "";
 }
 
 async function answerPermission(id, decision, card) {
