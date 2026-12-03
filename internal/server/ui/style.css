@@ -150,31 +150,50 @@ button:disabled { cursor: default; opacity: 0.4; }
 
 .msg { white-space: pre-wrap; overflow-wrap: anywhere; }
 
-.loading { max-width: 768px; margin: -16px auto 0; padding: 0 24px 28px; }
+.loading {
+  max-width: 768px;
+  margin: -16px auto 0;
+  padding: 0 24px 28px;
+  animation: loading-in 0.4s ease-out both;
+}
 .loading .bar {
   position: relative;
-  height: 3px;
-  border-radius: 3px;
-  background: var(--border);
+  height: 2px;
+  border-radius: 2px;
   overflow: hidden;
+  background: color-mix(in srgb, var(--border) 70%, transparent);
+  /* Fade the track and the sweep out at both ends. */
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
 }
-.loading .bar::before {
+.loading .bar::before,
+.loading .bar::after {
   content: "";
   position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 30%;
-  border-radius: 3px;
-  background: var(--muted);
-  animation: loading-slide 1.2s ease-in-out infinite;
+  inset: 0 auto 0 0;
+  width: 40%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, transparent, var(--text), transparent);
+  will-change: transform;
+  animation: loading-sweep 1.8s cubic-bezier(0.65, 0, 0.35, 1) infinite;
 }
-@keyframes loading-slide {
+/* A fainter trailing sweep, half a cycle behind, keeps the motion continuous. */
+.loading .bar::after {
+  opacity: 0.35;
+  animation-delay: -0.9s;
+}
+@keyframes loading-sweep {
   from { transform: translateX(-100%); }
-  to { transform: translateX(340%); }
+  to { transform: translateX(250%); }
+}
+@keyframes loading-in {
+  from { opacity: 0; transform: translateY(4px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .loading .bar::before { animation: loading-pulse 1.6s ease-in-out infinite; width: 100%; }
-  @keyframes loading-pulse { 50% { opacity: 0.3; } }
+  .loading { animation: none; }
+  .loading .bar::before { width: 100%; animation: loading-pulse 2s ease-in-out infinite; opacity: 0.5; }
+  .loading .bar::after { display: none; }
+  @keyframes loading-pulse { 50% { opacity: 0.15; } }
 }
 .msg.user {
   align-self: flex-end;
