@@ -301,4 +301,4 @@ it in `cmd/openh/main.go`. Parser tests with captured output go in
 
 ## License
 
-Apache 2.0 (proposed)
+Apache License 2.0. See [LICENSE](LICENSE).
