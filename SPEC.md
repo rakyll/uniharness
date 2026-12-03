@@ -2,7 +2,7 @@
 
 Version: v1 (server `0.1.0-dev`)
 
-openh exposes coding agents (Claude Code, OpenAI Codex, Antigravity)
+openh exposes coding agents (Claude Code, Codex, Antigravity)
 through a session-based HTTP API. A **session** is a conversation with one
 agent in one working directory. Clients send **inputs** to a session; the
 agent processes one input at a time and its activity is published as
@@ -481,8 +481,15 @@ data: {"seq":12,"time":"…","type":"text","text":"…","raw":{…}}
 - A session handles one input at a time (`409 busy` otherwise).
 - An input that runs longer than `-input-timeout` (default 30 minutes) fails
   with error `"timed out"`.
-- Idle sessions are closed after `-idle-ttl` (default 24 hours).
-- Sessions live in memory: they do not survive a server restart.
+- Idle sessions are deleted after `-idle-ttl` (default 24 hours).
+- Sessions are stored in `-sessions-dir` (default `~/.openh/sessions`), one
+  directory per session holding `session.json` and the event log
+  `events.jsonl`, and are restored when the server starts. An input that was
+  running when the server stopped ends as `canceled` (clean shutdown) or
+  `failed` with error `"openh restarted"` (crash). Deleting a session removes
+  its directory. With `-sessions-dir none`, sessions live in memory only.
+- Session files are readable only by the user running openh (directories
+  `0700`, files `0600`); they include `env` values and MCP configuration.
 
 ## Limits
 

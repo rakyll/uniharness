@@ -15,7 +15,7 @@ type Codex struct {
 }
 
 func (c *Codex) Name() string            { return "codex" }
-func (c *Codex) DisplayName() string     { return "OpenAI Codex" }
+func (c *Codex) DisplayName() string     { return "Codex" }
 func (c *Codex) Binary() (string, error) { return lookBinary(c.Path, "codex") }
 
 // Capabilities: `codex exec` never asks for approval (it runs with a fixed

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -41,6 +42,7 @@ func run() error {
 		maxSessions  = flag.Int("max-sessions", 100, "maximum number of live sessions")
 		idleTTL      = flag.Duration("idle-ttl", 24*time.Hour, "close sessions idle for longer than this")
 		inputTimeout = flag.Duration("input-timeout", 30*time.Minute, "maximum time an agent may spend on one input")
+		sessionsDir  = flag.String("sessions-dir", "", `directory where sessions are stored (default "~/.openh/sessions"; "none" keeps them in memory)`)
 		rateLimit    = flag.Float64("rate-limit", 20, "requests per second per client IP (0 disables)")
 		tlsCert      = flag.String("tls-cert", "", "TLS certificate file")
 		tlsKey       = flag.String("tls-key", "", "TLS key file")
@@ -76,9 +78,20 @@ func run() error {
 		}
 	}
 
+	switch *sessionsDir {
+	case "":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("finding the sessions directory: %w (set -sessions-dir)", err)
+		}
+		*sessionsDir = filepath.Join(home, ".openh", "sessions")
+	case "none":
+		*sessionsDir = ""
+	}
+
 	mgr, err := session.NewManager(session.Config{
 		AllowedRoots: roots, AllowBypass: *allowBypass, AllowMCPStdio: *allowStdio, MaxSessions: *maxSessions,
-		IdleTTL: *idleTTL, InputTimeout: *inputTimeout, Logger: log,
+		IdleTTL: *idleTTL, InputTimeout: *inputTimeout, SessionsDir: *sessionsDir, Logger: log,
 	}, reg)
 	if err != nil {
 		return err

@@ -84,6 +84,9 @@ type Config struct {
 	// EventBuffer is the number of past events retained per session for
 	// replay to late subscribers (0 = 10000).
 	EventBuffer int
+	// SessionsDir, when set, persists sessions there (one directory per
+	// session) so they survive restarts. Empty keeps sessions in memory.
+	SessionsDir string
 	Logger      *slog.Logger
 }
 
@@ -172,6 +175,10 @@ type Session struct {
 	cancel         context.CancelFunc
 	permissions    map[string]*pendingPermission
 	closedSeq      int64 // seq of the closed event, once published
+
+	store  *store   // nil when sessions are not persisted
+	evFile *os.File // events.jsonl, open for appending
+	log    *slog.Logger
 
 	events  []StreamEvent
 	maxEv   int
@@ -305,6 +312,13 @@ func (s *Session) appendLocked(se StreamEvent) {
 		s.closedSeq = se.Seq
 	}
 	s.events = append(s.events, se)
+	if s.evFile != nil {
+		if b, err := json.Marshal(se); err == nil {
+			if _, err := s.evFile.Write(append(b, '\n')); err != nil {
+				s.log.Warn("could not persist event", "session", s.id, "err", err)
+			}
+		}
+	}
 	if over := len(s.events) - s.maxEv; over > 0 {
 		s.events = append(s.events[:0:0], s.events[over:]...)
 	}
@@ -329,6 +343,7 @@ type Manager struct {
 
 	mu       sync.RWMutex
 	sessions map[string]*Session
+	store    *store
 
 	baseCtx context.Context
 	stop    context.CancelFunc
@@ -370,6 +385,15 @@ func NewManager(cfg Config, reg *harness.Registry) (*Manager, error) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	m := &Manager{cfg: cfg, registry: reg, log: cfg.Logger, sessions: make(map[string]*Session), baseCtx: ctx, stop: stop}
+	if cfg.SessionsDir != "" {
+		st, err := newStore(cfg.SessionsDir)
+		if err != nil {
+			stop()
+			return nil, fmt.Errorf("sessions dir: %w", err)
+		}
+		m.store = st
+		m.restore()
+	}
 	m.wg.Add(1)
 	go m.janitor()
 	return m, nil
@@ -381,7 +405,9 @@ func (m *Manager) Registry() *harness.Registry { return m.registry }
 // AllowedRoots returns the resolved allowed roots.
 func (m *Manager) AllowedRoots() []string { return append([]string(nil), m.cfg.AllowedRoots...) }
 
-// Shutdown cancels all in-flight inputs and closes all sessions.
+// Shutdown cancels all in-flight inputs and stops the manager. Persisted
+// sessions are kept on disk and restored by the next manager; in-memory
+// sessions are closed.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	ss := make([]*Session, 0, len(m.sessions))
@@ -391,10 +417,30 @@ func (m *Manager) Shutdown() {
 	m.sessions = map[string]*Session{}
 	m.mu.Unlock()
 	for _, s := range ss {
-		closeSession(s)
+		if s.store == nil {
+			closeSession(s)
+			continue
+		}
+		s.mu.Lock()
+		if s.cancel != nil {
+			s.cancel() // the input ends as canceled and is persisted as such
+		}
+		s.mu.Unlock()
 	}
 	m.stop()
 	m.wg.Wait()
+	for _, s := range ss {
+		s.mu.Lock()
+		for c := range s.subs {
+			close(c)
+		}
+		s.subs = map[chan StreamEvent]struct{}{}
+		if s.evFile != nil {
+			s.evFile.Close()
+			s.evFile = nil
+		}
+		s.mu.Unlock()
+	}
 }
 
 // ResolveWorkDir validates a user-supplied directory against the allowed
@@ -482,6 +528,7 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 		id: id, h: h, workDir: wd, model: opts.Model,
 		permissionMode: pm, mcpServers: mcp, env: env, status: StatusIdle,
 		createdAt: now, updatedAt: now, maxEv: m.cfg.EventBuffer, subs: map[chan StreamEvent]struct{}{},
+		log: m.log,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -490,6 +537,11 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 	}
 	if len(m.sessions) >= m.cfg.MaxSessions {
 		return nil, ErrTooManySessions
+	}
+	if m.store != nil {
+		if err := m.persistNew(s); err != nil {
+			return nil, err
+		}
 	}
 	m.sessions[s.id] = s
 	m.log.Info("session created", "session", s.id, "agent", h.Name(), "workdir", wd)
@@ -552,6 +604,17 @@ func (m *Manager) Delete(id string) error {
 		return ErrNotFound
 	}
 	closeSession(s)
+	if s.store != nil {
+		s.mu.Lock()
+		if s.evFile != nil {
+			s.evFile.Close()
+			s.evFile = nil
+		}
+		s.mu.Unlock()
+		if err := s.store.remove(id); err != nil {
+			m.log.Warn("could not remove session files", "session", id, "err", err)
+		}
+	}
 	m.log.Info("session deleted", "session", id)
 	return nil
 }
@@ -708,6 +771,7 @@ func (m *Manager) Send(id, input string) (*Pending, error) {
 	}
 	s.last = res
 	s.cancel = cancel
+	s.saveLocked()
 	s.status = StatusRunning
 	p.firstSeq = s.publishStatusLocked(string(StatusRunning), "", harness.Event{Type: EventStatus, Text: input})
 	s.mu.Unlock()
@@ -728,8 +792,9 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 		defer s.mu.Unlock()
 		if ev.Type == harness.EventSession {
 			// Native session ids are an internal detail used for resuming.
-			if ev.NativeID != "" {
+			if ev.NativeID != "" && ev.NativeID != s.nativeID {
 				s.nativeID = ev.NativeID
+				s.saveLocked()
 			}
 			return
 		}
@@ -765,6 +830,7 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 		s.setStatusLocked(StatusIdle)
 	}
 	s.cancel = nil
+	s.saveLocked()
 }
 
 // Cancel interrupts the input the session is currently processing.
@@ -913,4 +979,106 @@ func (m *Manager) Respond(id, requestID string, allow bool, message string) erro
 	s.publishPermissionLocked(EventPermissionResponse, requestID, status, message, pp.info.Tool, nil)
 	pp.decision <- harness.PermissionDecision{Allow: allow, Message: message}
 	return nil
+}
+
+// ---- persistence ------------------------------------------------------------
+
+// snapshotLocked returns the on-disk form of the session. s.mu must be held.
+func (s *Session) snapshotLocked() persisted {
+	p := persisted{
+		ID: s.id, Agent: s.h.Name(), WorkDir: s.workDir, Model: s.model, PermissionMode: s.permissionMode,
+		MCPServers: s.mcpServers, Env: s.env, NativeID: s.nativeID, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+	}
+	if s.last != nil {
+		r := *s.last
+		p.LastResult = &r
+	}
+	return p
+}
+
+// saveLocked writes session.json. s.mu must be held. Closed sessions are
+// not written: their files are being removed.
+func (s *Session) saveLocked() {
+	if s.store == nil || s.status == StatusClosed {
+		return
+	}
+	if err := s.store.save(s.snapshotLocked()); err != nil {
+		s.log.Warn("could not persist session", "session", s.id, "err", err)
+	}
+}
+
+// persistNew writes a new session to the store and opens its event log.
+func (m *Manager) persistNew(s *Session) error {
+	if err := m.store.save(s.snapshotLocked()); err != nil {
+		return fmt.Errorf("persisting session: %w", err)
+	}
+	f, err := m.store.openEvents(s.id)
+	if err != nil {
+		_ = m.store.remove(s.id)
+		return fmt.Errorf("persisting session: %w", err)
+	}
+	s.store, s.evFile = m.store, f
+	return nil
+}
+
+// restore loads persisted sessions. Sessions that no longer validate (agent
+// missing, workdir outside the roots, settings now disallowed) are skipped
+// and left on disk.
+func (m *Manager) restore() {
+	skip := func(id string, err error) {
+		m.log.Warn("skipping persisted session", "session", id, "err", err)
+	}
+	for _, l := range m.store.loadAll(m.cfg.EventBuffer, skip) {
+		h, err := m.registry.Get(l.Agent)
+		if err != nil {
+			skip(l.ID, fmt.Errorf("unknown agent %q", l.Agent))
+			continue
+		}
+		wd, err := m.ResolveWorkDir(l.WorkDir)
+		if err != nil {
+			skip(l.ID, err)
+			continue
+		}
+		pm, err := harness.ParsePermissionMode(string(l.PermissionMode))
+		if err != nil || (pm == harness.PermissionBypass && !m.cfg.AllowBypass) {
+			skip(l.ID, fmt.Errorf("permission_mode %q is not allowed", l.PermissionMode))
+			continue
+		}
+		mcp, err := harness.ValidateMCPServers(l.MCPServers, m.cfg.AllowMCPStdio)
+		if err != nil {
+			skip(l.ID, err)
+			continue
+		}
+		env, err := harness.ValidateEnv(l.Env)
+		if err != nil {
+			skip(l.ID, err)
+			continue
+		}
+		s := &Session{
+			id: l.ID, h: h, workDir: wd, model: l.Model, permissionMode: pm, mcpServers: mcp, env: env,
+			nativeID: l.NativeID, status: StatusIdle, createdAt: l.CreatedAt, updatedAt: l.UpdatedAt,
+			last: l.LastResult, events: l.events, nextSeq: l.seq, maxEv: m.cfg.EventBuffer,
+			subs: map[chan StreamEvent]struct{}{}, log: m.log, store: m.store,
+		}
+		f, err := m.store.openEvents(l.ID)
+		if err != nil {
+			skip(l.ID, err)
+			continue
+		}
+		s.evFile = f
+		s.mu.Lock()
+		// An input that was running when openh stopped can't be resumed.
+		if s.last != nil && s.last.Status == ResultRunning {
+			now := time.Now().UTC()
+			s.last.Status, s.last.Error, s.last.FinishedAt = ResultFailed, "openh restarted", &now
+			s.publishStatusLocked(string(ResultFailed), s.last.Error, harness.Event{Type: EventStatus})
+			s.publishStatusLocked(string(StatusIdle), "", harness.Event{Type: EventStatus})
+			s.saveLocked()
+		}
+		s.mu.Unlock()
+		m.sessions[s.id] = s
+	}
+	if n := len(m.sessions); n > 0 {
+		m.log.Info("restored sessions", "count", n, "dir", m.store.dir)
+	}
 }

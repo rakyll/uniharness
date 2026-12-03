@@ -58,11 +58,11 @@ if [ -z "${BASE:-}" ]; then
 	go install ./cmd/openh
 	GOBIN=$(go env GOBIN)
 	OPENH=${GOBIN:-$(go env GOPATH)/bin}/openh
-	"$OPENH" -addr 127.0.0.1:$PORT -root "$ROOT" -allow-mcp-stdio 2>"$ROOT/.openh.log" &
+	"$OPENH" -addr 127.0.0.1:$PORT -root "$ROOT" -sessions-dir none -allow-mcp-stdio 2>"$ROOT/.openh.log" &
 	SERVER_PID=$!
 	trap 'kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$ROOT"' EXIT
 	for _ in $(seq 50); do curl -sf "$BASE/healthz" >/dev/null && break; sleep 0.1; done
-	note "openh -addr 127.0.0.1:$PORT -root $ROOT -allow-mcp-stdio   (log: $ROOT/.openh.log)"
+	note "openh -addr 127.0.0.1:$PORT -root $ROOT -sessions-dir none -allow-mcp-stdio   (log: $ROOT/.openh.log)"
 else
 	:
 	ROOT=""

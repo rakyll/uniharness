@@ -1,7 +1,7 @@
 # openh
 
 openh is a server that runs coding agents behind one HTTP API. It supports
-Claude Code, OpenAI Codex and Antigravity.
+Claude Code, Codex and Antigravity.
 
 ## Install
 
@@ -83,7 +83,7 @@ leave these out:
 | `mcp_servers` | MCP servers for the agent (Claude Code and Codex). |
 
 A session handles one input at a time and always uses the agent it started
-with.
+with. Sessions are stored in `~/.openh/sessions` and survive restarts.
 
 ### Events
 
@@ -115,7 +115,8 @@ See [SPEC.md](SPEC.md) for the full API specification.
 | `-allow-bypass` | `false` | Allow `permission_mode: bypass` |
 | `-allow-mcp-stdio` | `false` | Allow stdio MCP servers |
 | `-input-timeout` | `30m` | Maximum time for one input |
-| `-idle-ttl` | `24h` | Close idle sessions after this long |
+| `-sessions-dir` | `~/.openh/sessions` | Where sessions are stored (`none` keeps them in memory) |
+| `-idle-ttl` | `24h` | Delete sessions that have been idle this long |
 | `-max-sessions` | `100` | Maximum number of sessions |
 | `-rate-limit` | `20` | Requests per second per client |
 | `-tls-cert`, `-tls-key` | | Serve HTTPS |

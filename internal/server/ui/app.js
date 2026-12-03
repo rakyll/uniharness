@@ -336,6 +336,38 @@ function append(node) {
   return node;
 }
 
+// Agent messages keep their raw text and are re-rendered (as Markdown when
+// they look like Markdown) at most once per animation frame while streaming.
+const rawText = new WeakMap();
+const dirty = new Set();
+
+function setAgentText(msg, text) {
+  rawText.set(msg, text);
+  if (dirty.size === 0) requestAnimationFrame(flushAgentText);
+  dirty.add(msg);
+}
+
+function agentText(msg) {
+  return rawText.get(msg) || "";
+}
+
+function flushAgentText() {
+  const s = $("scroll");
+  const nearBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 120;
+  for (const msg of dirty) {
+    const text = agentText(msg);
+    if (Markdown.looksLikeMarkdown(text)) {
+      msg.classList.add("md");
+      msg.replaceChildren(Markdown.render(text));
+    } else {
+      msg.classList.remove("md");
+      msg.textContent = text;
+    }
+  }
+  dirty.clear();
+  if (nearBottom) s.scrollTop = s.scrollHeight;
+}
+
 function agentMessage() {
   if (!state.agentMsg) state.agentMsg = append(el("div", "msg agent"));
   return state.agentMsg;
@@ -348,7 +380,7 @@ function render(e) {
       break;
     case "text":
       state.thinking = null;
-      agentMessage().textContent += e.text || "";
+      setAgentText(agentMessage(), agentText(agentMessage()) + (e.text || ""));
       break;
     case "thinking":
       if (!state.thinking) {
@@ -372,7 +404,7 @@ function render(e) {
     }
     case "result":
       // The final answer is authoritative; replace streamed text with it.
-      if (e.text) agentMessage().textContent = e.text;
+      if (e.text) setAgentText(agentMessage(), e.text);
       break;
     case "error":
       append(el("div", "note error", e.text || "Error"));
@@ -395,7 +427,7 @@ function renderStatus(e) {
       setStatus("running");
       break;
     case "completed":
-      if (e.text && (!state.agentMsg || !state.agentMsg.textContent)) agentMessage().textContent = e.text;
+      if (e.text && (!state.agentMsg || !agentText(state.agentMsg))) setAgentText(agentMessage(), e.text);
       break;
     case "failed":
     case "canceled":
@@ -466,14 +498,6 @@ document.addEventListener("DOMContentLoaded", () => {
   $("delete").addEventListener("click", deleteSession);
   $("options-toggle").addEventListener("click", () => {
     $("options").hidden = !$("options").hidden;
-  });
-  $("open-session").addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const id = $("open-id").value.trim();
-    if (id) {
-      $("open-id").value = "";
-      openSession(id);
-    }
   });
   const input = $("input");
   input.addEventListener("input", autoGrow);

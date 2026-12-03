@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net/http"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -22,9 +23,10 @@ func TestUI(t *testing.T) {
 	}
 
 	for path, ctype := range map[string]string{
-		"/ui/":          "text/html",
-		"/ui/app.js":    "javascript",
-		"/ui/style.css": "text/css",
+		"/ui/":            "text/html",
+		"/ui/app.js":      "javascript",
+		"/ui/markdown.js": "javascript",
+		"/ui/style.css":   "text/css",
 	} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
@@ -55,7 +57,9 @@ func TestUI(t *testing.T) {
 
 // The UI must never insert HTML from data, and must not need inline code.
 func TestUISourceIsSafe(t *testing.T) {
-	js, _ := uiFiles.ReadFile("ui/app.js")
+	app, _ := uiFiles.ReadFile("ui/app.js")
+	md, _ := uiFiles.ReadFile("ui/markdown.js")
+	js := append(append([]byte{}, app...), md...)
 	html, _ := uiFiles.ReadFile("ui/index.html")
 	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "alert(", "confirm(", "prompt("} {
 		if strings.Contains(string(js), bad) {
@@ -64,5 +68,18 @@ func TestUISourceIsSafe(t *testing.T) {
 	}
 	if regexp.MustCompile(`<script>|<style>|\son[a-z]+=|style="`).Match(html) {
 		t.Error("index.html contains inline script, style or event handler")
+	}
+}
+
+// TestMarkdownRenderer runs the UI's Markdown renderer tests in Node, when
+// Node is installed.
+func TestMarkdownRenderer(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	out, err := exec.Command(node, "testdata/markdown_test.js", "ui/markdown.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("markdown tests failed: %v\n%s", err, out)
 	}
 }
