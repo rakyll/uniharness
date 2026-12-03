@@ -148,6 +148,7 @@ function newChat() {
   closeStream();
   state.id = null;
   state.status = null;
+  showLoading(false);
   $("main").classList.add("fresh");
   $("topbar").hidden = true;
   $("welcome").hidden = false;
@@ -215,10 +216,22 @@ function closeStream() {
 
 function setStatus(status) {
   state.status = status;
-  const label = { running: "Working…", idle: "", closed: "Closed" }[status];
+  const label = { running: "", idle: "", closed: "Closed" }[status];
   $("s-status").textContent = label === undefined ? status : label;
+  showLoading(status === "running");
   $("input").disabled = status === "closed";
   setSendButton();
+}
+
+// The loading bar sits at the bottom of the conversation while the agent works.
+function showLoading(on) {
+  const bar = $("loading");
+  if (bar.hidden === !on) return;
+  bar.hidden = !on;
+  if (on) {
+    const s = $("scroll");
+    if (s.scrollHeight - s.scrollTop - s.clientHeight < 160) s.scrollTop = s.scrollHeight;
+  }
 }
 
 function setSendButton() {

@@ -159,6 +159,33 @@ button:disabled { cursor: default; opacity: 0.4; }
 }
 
 .msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.loading { max-width: 768px; margin: -16px auto 0; padding: 0 24px 28px; }
+.loading .bar {
+  position: relative;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+}
+.loading .bar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 30%;
+  border-radius: 3px;
+  background: var(--muted);
+  animation: loading-slide 1.2s ease-in-out infinite;
+}
+@keyframes loading-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(340%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading .bar::before { animation: loading-pulse 1.6s ease-in-out infinite; width: 100%; }
+  @keyframes loading-pulse { 50% { opacity: 0.3; } }
+}
 .msg.user {
   align-self: flex-end;
   max-width: 75%;
