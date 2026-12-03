@@ -12,3 +12,11 @@ func interruptProcess(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+// killProcessGroup kills the harness if it is still running. Without process
+// groups, its children cannot be found.
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}

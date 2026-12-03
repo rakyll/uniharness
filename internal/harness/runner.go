@@ -84,15 +84,25 @@ func (s *stdinWriter) close() {
 	}
 }
 
+// waitDelay is how long a canceled harness gets to exit after SIGINT, and
+// how long a finished harness' leftover children may hold its output open,
+// before the whole process group is killed.
+var waitDelay = 10 * time.Second
+
 // runCommand executes cmd, streams parsed events to emit and returns the
-// result. Cancelling ctx interrupts the harness (SIGINT, then SIGKILL).
+// result. Cancelling ctx interrupts the harness (SIGINT to its process group,
+// then SIGKILL after waitDelay).
+//
+// The harness runs in its own process group. When it exits, whatever it left
+// behind in that group (tool commands, MCP servers, ...) is killed, and the
+// harness is always reaped, so no orphaned or zombie processes remain.
 func runCommand(ctx context.Context, c command, p lineParser, emit func(Event)) (Result, error) {
 	cmd := exec.CommandContext(ctx, c.bin, c.args...)
 	cmd.Dir = c.dir
 	cmd.Env = environ(os.Environ(), c.env)
 	setProcessGroup(cmd)
 	cmd.Cancel = func() error { return interruptProcess(cmd) }
-	cmd.WaitDelay = 10 * time.Second
+	cmd.WaitDelay = waitDelay
 
 	var in *stdinWriter
 	if c.interactive {
@@ -104,16 +114,33 @@ func runCommand(ctx context.Context, c command, p lineParser, emit func(Event)) 
 	} else if c.stdin != "" {
 		cmd.Stdin = strings.NewReader(c.stdin)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{}, err
-	}
+	// stdout goes through an io.Pipe rather than cmd.StdoutPipe: Wait then
+	// owns the OS pipe and, via WaitDelay, stops waiting for it even if a
+	// leftover child still holds it open. We close pw once Wait returns, so
+	// the reader below always sees EOF.
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
 	stderr := &tailBuffer{max: stderrTailBytes}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return Result{}, fmt.Errorf("starting %s: %w", c.bin, err)
 	}
+	var waitErr error
+	exited := make(chan struct{})
+	go func() {
+		waitErr = cmd.Wait()
+		killProcessGroup(cmd) // leftovers of the harness
+		pw.Close()
+		close(exited)
+	}()
+	// abort kills the harness and waits until it has been reaped.
+	abort := func() {
+		killProcessGroup(cmd)
+		go io.Copy(io.Discard, pr) // unblock output copying
+		<-exited
+	}
+
 	if in != nil {
 		procCtx, done := context.WithCancel(ctx)
 		defer done()
@@ -124,12 +151,13 @@ func runCommand(ctx context.Context, c command, p lineParser, emit func(Event)) 
 			_, err := io.WriteString(in.w, c.stdin)
 			in.mu.Unlock()
 			if err != nil {
+				abort()
 				return Result{}, fmt.Errorf("writing to %s: %w", c.bin, err)
 			}
 		}
 	}
 
-	sc := bufio.NewScanner(stdout)
+	sc := bufio.NewScanner(pr)
 	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
@@ -142,10 +170,15 @@ func runCommand(ctx context.Context, c command, p lineParser, emit func(Event)) 
 	}
 	scanErr := sc.Err()
 	if scanErr != nil {
-		// Drain so the child does not block on a full pipe.
-		_, _ = io.Copy(io.Discard, stdout)
+		// Drain so the harness does not block on a full pipe.
+		_, _ = io.Copy(io.Discard, pr)
 	}
-	waitErr := cmd.Wait()
+	<-exited
+	if errors.Is(waitErr, exec.ErrWaitDelay) {
+		// The harness exited cleanly; only a leftover child kept its
+		// output open, and that child has been killed.
+		waitErr = nil
+	}
 	res := p.result()
 
 	if ctx.Err() != nil {

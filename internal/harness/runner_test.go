@@ -4,7 +4,11 @@ package harness
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -56,5 +60,101 @@ func TestRunCommandEnv(t *testing.T) {
 	}
 	if res.Text != "overridden session" {
 		t.Fatalf("text = %q", res.Text)
+	}
+}
+
+// alive reports whether the process whose pid is in file is still running.
+func alive(t *testing.T, file string) bool {
+	t.Helper()
+	var pid int
+	for range 50 { // the script writes the file in the background
+		b, _ := os.ReadFile(file)
+		if pid, _ = strconv.Atoi(strings.TrimSpace(string(b))); pid > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pid <= 0 {
+		t.Fatalf("no pid in %s", file)
+	}
+	for range 100 { // give the kill a moment to land
+		if syscall.Kill(pid, 0) != nil {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
+}
+
+func TestRunCommandReapsLeftoverChildren(t *testing.T) {
+	// The agent exits but leaves a tool process behind that still holds
+	// its stdout. The run must finish and the leftover must be killed.
+	defer func(d time.Duration) { waitDelay = d }(waitDelay)
+	waitDelay = 300 * time.Millisecond
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	script := `sleep 300 & echo $! > ` + pidFile + `; ` +
+		`echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'`
+	done := make(chan struct{})
+	var res Result
+	var err error
+	go func() {
+		defer close(done)
+		res, err = runCommand(context.Background(), command{bin: "/bin/sh", args: []string{"-c", script}}, &codexParser{}, func(Event) {})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not finish while a leftover child held stdout")
+	}
+	if err != nil || res.Text != "done" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if alive(t, pidFile) {
+		t.Fatal("leftover child process was not killed")
+	}
+}
+
+func TestRunCommandCancelKillsProcessGroup(t *testing.T) {
+	// The agent ignores SIGINT and has a child: cancel must still end both.
+	defer func(d time.Duration) { waitDelay = d }(waitDelay)
+	waitDelay = 300 * time.Millisecond
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	script := `trap '' INT; sleep 300 & echo $! > ` + pidFile + `; while :; do sleep 1; done`
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := runCommand(ctx, command{bin: "/bin/sh", args: []string{"-c", script}}, &codexParser{}, func(Event) {})
+		done <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancellation error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("canceled run did not finish")
+	}
+	if alive(t, pidFile) {
+		t.Fatal("child process survived cancellation")
+	}
+}
+
+func TestRunCommandStdinWriteErrorReaps(t *testing.T) {
+	// If writing the initial stdin fails, the process must still be
+	// killed and reaped rather than left behind.
+	defer func(d time.Duration) { waitDelay = d }(waitDelay)
+	waitDelay = 300 * time.Millisecond
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	script := `sleep 300 & echo $! > ` + pidFile + `; exec 0<&-; while :; do sleep 1; done`
+	big := strings.Repeat("x", 1<<20) // larger than a pipe buffer
+	_, err := runCommand(context.Background(), command{bin: "/bin/sh", args: []string{"-c", script}, stdin: big, interactive: true},
+		&acpParser{pending: map[int]string{}}, func(Event) {})
+	if err == nil {
+		t.Fatal("expected a stdin write error")
+	}
+	if alive(t, pidFile) {
+		t.Fatal("process group survived a stdin write error")
 	}
 }
