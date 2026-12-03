@@ -92,34 +92,36 @@ func TestAuth(t *testing.T) {
 func TestSessionFlow(t *testing.T) {
 	ts := newTestServer(t)
 
-	r, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo"}`, testToken)
-	if r.StatusCode != 201 {
-		t.Fatalf("create = %d %v", r.StatusCode, m)
+	// The first input creates the session; without an id, a UUID is generated.
+	r, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","input":"hello"}`, testToken)
+	if r.StatusCode != 200 || m["status"] != "completed" || m["output"] != "hello" {
+		t.Fatalf("first input = %d %v", r.StatusCode, m)
 	}
-	id := m["id"].(string)
-
-	r, m = do(t, ts, "POST", "/v1/sessions/"+id, `{"input":"hello"}`, testToken)
-	if r.StatusCode != 200 || m["status"] != "completed" || m["output"] != "hello" || m["session_id"] != id {
-		t.Fatalf("send input = %d %v", r.StatusCode, m)
+	id, _ := m["session_id"].(string)
+	if len(id) != 36 || r.Header.Get("Location") != "/v1/sessions/"+id {
+		t.Fatalf("session_id = %q, Location = %q", id, r.Header.Get("Location"))
 	}
 	for _, k := range []string{"exec_id", "result", "prompt"} {
 		if _, ok := m[k]; ok {
 			t.Fatalf("response must not contain %q: %v", k, m)
 		}
 	}
-	// Input goes only to an existing session id.
-	if r, _ := do(t, ts, "POST", "/v1/sessions/ses_missing", `{"input":"hi"}`, testToken); r.StatusCode != 404 {
-		t.Fatalf("unknown session = %d", r.StatusCode)
+
+	// Follow-up inputs only need the session id...
+	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"input":"again"}`, testToken); r.StatusCode != 200 || m["output"] != "again" {
+		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
 	}
-	if r, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","input":"hi"}`, testToken); r.StatusCode != 400 ||
-		m["error"].(map[string]any)["message"] != `unknown field "input"` {
-		t.Fatalf("input on create = %d %v, want 400 unknown field", r.StatusCode, m)
+	// ...may repeat matching configuration...
+	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"harness":"echo","permission_mode":"default","input":"same"}`, testToken); r.StatusCode != 200 {
+		t.Fatalf("matching config = %d %v", r.StatusCode, m)
 	}
+	// ...but must not change it.
+	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"permission_mode":"plan","input":"x"}`, testToken); r.StatusCode != 409 {
+		t.Fatalf("changed config = %d %v, want 409", r.StatusCode, m)
+	}
+
 	if r, _ := do(t, ts, "POST", "/v1/sessions/"+id, `{"prompt":"hi"}`, testToken); r.StatusCode != 400 {
 		t.Fatalf("legacy prompt field = %d, want 400", r.StatusCode)
-	}
-	if r, _ := do(t, ts, "GET", "/v1/sessions/"+id+"/exec_123", "", testToken); r.StatusCode != 404 {
-		t.Fatalf("execution route still exists: %d", r.StatusCode)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -133,22 +135,27 @@ func TestSessionFlow(t *testing.T) {
 
 	_, m = do(t, ts, "GET", "/v1/sessions/"+id, "", testToken)
 	lr, _ := m["last_result"].(map[string]any)
-	if m["status"] != "idle" || lr == nil || lr["input"] != "hello" || lr["output"] != "hello" {
+	if m["status"] != "idle" || m["id"] != id || lr == nil || lr["input"] != "same" {
 		t.Fatalf("session = %v", m)
 	}
 
-	r, _ = do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","workdir":"/etc"}`, testToken)
-	if r.StatusCode != 400 {
-		t.Fatalf("workdir outside root = %d", r.StatusCode)
+	// Invalid first inputs create nothing.
+	_, before := do(t, ts, "GET", "/v1/sessions", "", testToken)
+	for _, body := range []string{
+		`{"input":"no harness"}`,
+		`{"harness":"echo","input":"   "}`,
+		`{"harness":"echo","workdir":"/etc","input":"x"}`,
+		`{"harness":"echo","bogus":1,"input":"x"}`,
+		`{"harness":"echo","mcp_servers":{"x":{"url":"https://x.example/mcp"}},"input":"x"}`, // echo has no MCP
+		`{"harness":"echo","input":"x","mode":"wait"}`,
+	} {
+		if r, m := do(t, ts, "POST", "/v1/sessions", body, testToken); r.StatusCode != 400 {
+			t.Errorf("%s = %d %v, want 400", body, r.StatusCode, m)
+		}
 	}
-	r, _ = do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","bogus":1}`, testToken)
-	if r.StatusCode != 400 {
-		t.Fatalf("unknown field = %d", r.StatusCode)
-	}
-	// The echo harness does not support MCP.
-	r, _ = do(t, ts, "POST", "/v1/sessions", `{"harness":"echo","mcp_servers":{"x":{"url":"https://x.example/mcp"}}}`, testToken)
-	if r.StatusCode != 400 {
-		t.Fatalf("mcp on unsupported harness = %d", r.StatusCode)
+	_, after := do(t, ts, "GET", "/v1/sessions", "", testToken)
+	if len(after["sessions"].([]any)) != len(before["sessions"].([]any)) {
+		t.Fatal("invalid first input created a session")
 	}
 
 	if r, _ = do(t, ts, "DELETE", "/v1/sessions/"+id, "", testToken); r.StatusCode != 204 {
@@ -161,12 +168,10 @@ func TestSessionFlow(t *testing.T) {
 
 func TestStreamInput(t *testing.T) {
 	ts := newTestServer(t)
-	_, m := do(t, ts, "POST", "/v1/sessions", `{"harness":"echo"}`, testToken)
-	id := m["id"].(string)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/sessions/"+id, strings.NewReader(`{"input":"hi","mode":"stream"}`))
+	// Streaming the first input of a new session; its id comes back in Location.
+	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/sessions", strings.NewReader(`{"harness":"echo","input":"hi","mode":"stream"}`))
 	req.Header.Set("Authorization", "Bearer "+testToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -175,6 +180,9 @@ func TestStreamInput(t *testing.T) {
 	defer resp.Body.Close()
 	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
 		t.Fatalf("content-type = %q", ct)
+	}
+	if !strings.HasPrefix(resp.Header.Get("Location"), "/v1/sessions/") {
+		t.Fatalf("Location = %q", resp.Header.Get("Location"))
 	}
 	var events []string
 	var last string
@@ -190,7 +198,7 @@ func TestStreamInput(t *testing.T) {
 	if !strings.Contains(last, `"status":"completed"`) {
 		t.Fatalf("final status event = %s", last)
 	}
-	want := "session_status,status,text,status"
+	want := "status,text,status"
 	if got := strings.Join(events, ","); got != want {
 		t.Fatalf("events = %s, want %s", got, want)
 	}
@@ -207,5 +215,31 @@ func TestLimiter(t *testing.T) {
 	}
 	if !l.allow("a", now.Add(1100*time.Millisecond)) {
 		t.Fatal("tokens not refilled")
+	}
+}
+
+func TestClientSessionID(t *testing.T) {
+	ts := newTestServer(t)
+	// The first input to an unknown id creates the session with that id.
+	r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"harness":"echo","input":"hi"}`, testToken)
+	if r.StatusCode != 200 || m["session_id"] != "build-42" || r.Header.Get("Location") != "/v1/sessions/build-42" {
+		t.Fatalf("first input with id = %d %v", r.StatusCode, m)
+	}
+	if r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"input":"again"}`, testToken); r.StatusCode != 200 || m["session_id"] != "build-42" {
+		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
+	}
+	if r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"harness":"claude","input":"x"}`, testToken); r.StatusCode != 409 ||
+		m["error"].(map[string]any)["message"] != `session "build-42" uses harness "echo" and cannot switch to "claude"; start a new session instead` {
+		t.Fatalf("switching harness = %d %v, want 409", r.StatusCode, m)
+	}
+	// The session is untouched and still answers with its original harness.
+	if _, m := do(t, ts, "GET", "/v1/sessions/build-42", "", testToken); m["harness"] != "echo" {
+		t.Fatalf("harness changed: %v", m)
+	}
+	if r, m := do(t, ts, "POST", "/v1/sessions/unknown", `{"input":"x"}`, testToken); r.StatusCode != 400 {
+		t.Fatalf("unknown id without harness = %d %v, want 400", r.StatusCode, m)
+	}
+	if r, _ := do(t, ts, "POST", "/v1/sessions/..bad", `{"harness":"echo","input":"x"}`, testToken); r.StatusCode != 400 {
+		t.Fatalf("invalid id = %d", r.StatusCode)
 	}
 }

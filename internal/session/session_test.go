@@ -2,9 +2,13 @@ package session
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,11 +91,11 @@ func TestSessionLifecycle(t *testing.T) {
 	cancel()
 	var seq []string
 	for _, ev := range replay {
-		if ev.Type == EventSessionStatus || ev.Type == EventStatus {
+		if ev.Type == EventStatus {
 			seq = append(seq, string(ev.Type)+":"+ev.Status)
 		}
 	}
-	one := "session_status:running status:running status:completed session_status:idle"
+	one := "status:running status:completed status:idle"
 	want := one + " " + one // two inputs
 	if got := strings.Join(seq, " "); got != want {
 		t.Fatalf("status sequence\n got  %s\n want %s", got, want)
@@ -101,8 +105,8 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 	replay, _, cancel = s.Subscribe(0)
 	cancel()
-	if last := replay[len(replay)-1]; last.Type != EventSessionStatus || last.Status != "closed" {
-		t.Fatalf("last event = %+v, want session_status closed", last)
+	if last := replay[len(replay)-1]; last.Type != EventStatus || last.Status != "closed" {
+		t.Fatalf("last event = %+v, want status closed", last)
 	}
 	if _, err := m.Get(s.ID()); err != ErrNotFound {
 		t.Fatalf("err = %v", err)
@@ -218,5 +222,99 @@ func TestReapIdle(t *testing.T) {
 	m.reapIdle(time.Now().Add(48 * time.Hour))
 	if _, err := m.Get(s.ID()); err != ErrNotFound {
 		t.Fatal("idle session was not reaped")
+	}
+}
+
+func TestSessionIDs(t *testing.T) {
+	m, _ := newTestManager(t, &fakeHarness{})
+	uuidRE := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	a, err := m.Create(CreateOptions{Harness: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := m.Create(CreateOptions{Harness: "fake"})
+	if !uuidRE.MatchString(a.ID()) || a.ID() == b.ID() {
+		t.Fatalf("generated ids %q, %q are not distinct v4 UUIDs", a.ID(), b.ID())
+	}
+
+	c, err := m.Create(CreateOptions{ID: "my-session_1.0", Harness: "fake"})
+	if err != nil || c.ID() != "my-session_1.0" {
+		t.Fatalf("custom id: %v %v", c, err)
+	}
+	if _, err := m.Create(CreateOptions{ID: "my-session_1.0", Harness: "fake"}); err != ErrExists {
+		t.Fatalf("duplicate id err = %v, want ErrExists", err)
+	}
+	for _, bad := range []string{"-x", ".x", "a/b", "a b", "../x", strings.Repeat("a", 129)} {
+		if _, err := m.Create(CreateOptions{ID: bad, Harness: "fake"}); err == nil {
+			t.Errorf("id %q accepted", bad)
+		}
+	}
+	// Ids are reusable after the session is deleted.
+	_ = m.Delete("my-session_1.0")
+	if _, err := m.Create(CreateOptions{ID: "my-session_1.0", Harness: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInputCreatesSession(t *testing.T) {
+	m, _ := newTestManager(t, &fakeHarness{})
+
+	// No id: a new session with a generated id.
+	p, err := m.Input("", CreateOptions{Harness: "fake"}, "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	id := p.Session().ID()
+	if got := p.Result(); got.SessionID != id || got.Output != "echo: hello" {
+		t.Fatalf("result = %+v", got)
+	}
+	// Same id, no config: goes to the existing session.
+	p2, err := m.Input(id, CreateOptions{}, "again")
+	if err != nil || p2.Session() != p.Session() {
+		t.Fatalf("follow-up: %v", err)
+	}
+	<-p2.Done()
+	// Matching config is fine, a different one is a conflict.
+	if p3, err := m.Input(id, CreateOptions{Harness: "fake", PermissionMode: "default"}, "x"); err != nil {
+		t.Fatalf("matching config: %v", err)
+	} else {
+		<-p3.Done()
+	}
+	if _, err := m.Input(id, CreateOptions{Model: "other"}, "x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed config err = %v, want ErrConflict", err)
+	}
+	// Unknown id without a harness cannot start a session.
+	if _, err := m.Input("new-one", CreateOptions{}, "x"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing harness err = %v", err)
+	}
+	if _, err := m.Get("new-one"); err != ErrNotFound {
+		t.Fatal("session created without a harness")
+	}
+}
+
+func TestInputConcurrentFirstInputs(t *testing.T) {
+	m, _ := newTestManager(t, &fakeHarness{block: make(chan struct{})})
+	var wg sync.WaitGroup
+	var created, busy atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := m.Input("shared", CreateOptions{Harness: "fake"}, "hi")
+			switch {
+			case err == nil:
+				created.Add(1)
+			case errors.Is(err, ErrBusy):
+				busy.Add(1)
+			default:
+				t.Errorf("unexpected err %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if created.Load() != 1 || busy.Load() != 7 || len(m.List()) != 1 {
+		t.Fatalf("created=%d busy=%d sessions=%d", created.Load(), busy.Load(), len(m.List()))
 	}
 }

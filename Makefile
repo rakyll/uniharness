@@ -1,7 +1,7 @@
-.PHONY: build test vet run
+.PHONY: install test vet run
 
-build:
-	go build -o bin/openh ./cmd/openh
+install:
+	go install ./cmd/openh
 
 test:
 	go test -race ./...
@@ -9,5 +9,5 @@ test:
 vet:
 	gofmt -l . && go vet ./...
 
-run: build
-	./bin/openh
+run: install
+	openh

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # demo.sh: a guided tour of the openh API.
 #
-# By default it builds openh, starts it on a random local port with a
+# By default it installs openh (go install), starts it on a random local port with a
 # throwaway workdir root, runs every feature against a real harness, and
 # shuts it down again.
 #
@@ -55,8 +55,10 @@ if [ -z "${BASE:-}" ]; then
 	PORT=$((20000 + RANDOM % 20000))
 	TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 	BASE=http://127.0.0.1:$PORT
-	go build -o bin/openh ./cmd/openh
-	OPENH_TOKEN=$TOKEN ./bin/openh -addr 127.0.0.1:$PORT -root "$ROOT" -allow-mcp-stdio 2>"$ROOT/.openh.log" &
+	go install ./cmd/openh
+	GOBIN=$(go env GOBIN)
+	OPENH=${GOBIN:-$(go env GOPATH)/bin}/openh
+	OPENH_TOKEN=$TOKEN "$OPENH" -addr 127.0.0.1:$PORT -root "$ROOT" -allow-mcp-stdio 2>"$ROOT/.openh.log" &
 	SERVER_PID=$!
 	trap 'kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$ROOT"' EXIT
 	for _ in $(seq 50); do curl -sf "$BASE/healthz" >/dev/null && break; sleep 0.1; done
@@ -89,15 +91,15 @@ fi
 note "Using harness: $HARNESS"
 
 # ---- 3. sessions -------------------------------------------------------------------
-step "4. Create a session"
-OUT=$(api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"permission_mode\":\"plan\"}")
+step "4. The first input creates the session (no id given, so openh generates a UUID)"
+OUT=$(api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"permission_mode\":\"plan\",\"input\":\"Remember the number 42. Reply with just OK.\"}")
 echo "$OUT"
-SID=$(echo "$OUT" | sed '$d' | json id)
+SID=$(echo "$OUT" | sed '$d' | json session_id)
 
-step "5. Send an input (default mode): blocks until the harness is done"
-api POST "/v1/sessions/$SID" '{"input":"Remember the number 42. Reply with just OK."}'
+step "5. The session now exists"
+api GET "/v1/sessions/$SID"
 
-step "6. Send another input in stream mode: Server-Sent Events while the harness works"
+step "6. Follow-up input in stream mode: only the session id is needed"
 note "The session resumes the same harness conversation, so it remembers 42."
 show "curl -N -X POST /v1/sessions/$SID -d '{\"input\":\"...\",\"mode\":\"stream\"}'"
 curl -sSN -H "Authorization: Bearer $TOKEN" \
@@ -126,42 +128,43 @@ step "11. The session keeps the latest result as last_result"
 api GET "/v1/sessions/$SID"
 
 step "12. Replay the whole session event log (resumable with ?after=SEQ)"
-note "session_status = session state; status = progress on each input; the rest come from the harness."
+note "status = session status changes; the rest come from the harness."
 show "curl -N /v1/sessions/$SID/events?after=0"
 curl -sSN --max-time 3 -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null | sse || true
 
+step "13. Choose your own session id: the first input to an unknown id creates it"
+api POST /v1/sessions/demo-build-42 "{\"harness\":\"$HARNESS\",\"permission_mode\":\"plan\",\"input\":\"Reply with just the word ready.\"}" |
+	grep -E '"(session_id|status|output)"|HTTP'
+note "Repeating matching configuration is fine; changing it is a conflict:"
+api POST /v1/sessions/demo-build-42 '{"permission_mode":"accept_edits","input":"hi"}'
+api DELETE /v1/sessions/demo-build-42 >/dev/null
+
 # ---- 4. MCP ------------------------------------------------------------------------
-step "13. Per-session MCP servers"
+step "14. Per-session MCP servers, set on the first input"
 MCP="{\"openhtest\":{\"command\":\"python3\",\"args\":[\"$REPO/scripts/testdata/mcp_echo_server.py\"]}}"
-OUT=$(api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"mcp_servers\":$MCP}")
-echo "$OUT"
-MSID=$(echo "$OUT" | sed '$d' | json id)
+OUT=$(api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"mcp_servers\":$MCP,\"input\":\"Call the secret_word tool from the openhtest MCP server and reply with exactly what it returns.\"}")
+echo "$OUT" | grep -E '"(session_id|status|output|error|code|message)"|HTTP'
+MSID=$(echo "$OUT" | sed '$d' | json session_id)
 if [ -n "$MSID" ]; then
-	note "Only server names are exposed (mcp_servers above). Asking the agent to call the tool:"
-	api POST "/v1/sessions/$MSID" '{"input":"Call the secret_word tool from the openhtest MCP server and reply with exactly what it returns."}' |
-		grep -E '"(status|output|error)"|HTTP'
-	note "(Expected answer: OCTARINE-42. Managed/enterprise CLI policies may block MCP servers.)"
+	note "(Expected output: OCTARINE-42. Managed/enterprise CLI policies may block MCP servers.)"
+	note "Only server names are exposed on the session:"
+	api GET "/v1/sessions/$MSID" | grep -A2 -E '"mcp_servers"'
 	api DELETE "/v1/sessions/$MSID" >/dev/null
 else
 	note "$HARNESS has no per-session MCP support (see capabilities.mcp in step 3)."
 fi
 
 # ---- 5. validation -----------------------------------------------------------------
-step "14. Input validation"
-api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"workdir\":\"/etc\"}"
-api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"permission_mode\":\"bypass\"}"
-api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"model\":\"--dangerously-skip-permissions\"}"
+step "15. Input validation: invalid first inputs create nothing"
+api POST /v1/sessions '{"input":"hi"}'
+api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"workdir\":\"/etc\",\"input\":\"hi\"}"
+api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"permission_mode\":\"bypass\",\"input\":\"hi\"}"
+api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"model\":\"--dangerously-skip-permissions\",\"input\":\"hi\"}"
 api POST "/v1/sessions/$SID" '{"input":"hi","mode":"wait"}'
-note "Inputs can only be sent to an existing session, by its id:"
-api POST /v1/sessions/ses_doesnotexist '{"input":"hi"}'
-api POST /v1/sessions "{\"harness\":\"$HARNESS\",\"input\":\"hi\"}"
 api PUT /v1/sessions
 
 # ---- 6. teardown -------------------------------------------------------------------
-step "15. List sessions"
-api GET /v1/sessions
-
-step "16. Delete the session: watchers get session_status closed"
+step "16. Delete the session: watchers get status closed"
 show "curl -N /v1/sessions/$SID/events?after=<latest>  (in the background)"
 LAST=$(curl -sSN --max-time 2 -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null |
 	sed -n 's/^id: //p' | tail -1 || true)

@@ -16,10 +16,10 @@ resumes it on every input, so a session works as one continuous conversation.
 ## Quick start
 
 ```sh
-go build -o bin/openh ./cmd/openh
+go install github.com/rakyll/openh/cmd/openh@latest   # or `go install ./cmd/openh` from a checkout
 
 # Sessions may only use workdirs under the given roots (default: cwd).
-OPENH_TOKEN=$(openssl rand -hex 32) ./bin/openh -root ~/src
+OPENH_TOKEN=$(openssl rand -hex 32) openh -root ~/src
 ```
 
 If `OPENH_TOKEN` is not set, openh generates a token and stores it at
@@ -29,23 +29,25 @@ If `OPENH_TOKEN` is not set, openh generates a token and stores it at
 TOKEN=$(cat ~/.config/openh/token)
 H="Authorization: Bearer $TOKEN"
 
-# Create a session
-curl -s -H "$H" -d '{"harness":"claude","workdir":"/Users/me/src/app"}' \
+# The first input creates the session. Without an id in the URL, openh
+# generates a UUID and returns it as session_id.
+curl -s -H "$H" -d '{"harness":"claude","workdir":"/Users/me/src/app","input":"Summarize this repo"}' \
   localhost:7777/v1/sessions
-# → {"id":"ses_…","harness":"claude","status":"idle",…}
+# → {"session_id":"5f0c9d4e-…","status":"completed","input":"…","output":"…",…}
 
-# Send an input to the session and wait for the output
-curl -s -H "$H" -d '{"input":"Summarize this repo"}' \
-  localhost:7777/v1/sessions/ses_...
-# → {"session_id":"ses_…","status":"completed","input":"…","output":"…",…}
+# Or pick the session id yourself
+curl -s -H "$H" -d '{"harness":"claude","input":"Summarize this repo"}' \
+  localhost:7777/v1/sessions/my-app
+
+# Follow-up inputs only need the session id
+curl -s -H "$H" -d '{"input":"Now add tests"}' localhost:7777/v1/sessions/my-app
 
 # Or stream the harness's events while it works
-curl -N -H "$H" -d '{"input":"Now add tests","mode":"stream"}' \
-  localhost:7777/v1/sessions/ses_...
+curl -N -H "$H" -d '{"input":"Run the tests","mode":"stream"}' localhost:7777/v1/sessions/my-app
 ```
 
 See [`scripts/demo.sh`](scripts/demo.sh) for a guided tour of every feature.
-It builds openh, starts it on a random local port, runs everything against
+It installs openh, starts it on a random local port, runs everything against
 an installed harness (`HARNESS=claude|codex|antigravity`), then cleans up.
 [`scripts/smoke.sh`](scripts/smoke.sh) is a shorter end-to-end check.
 
@@ -57,37 +59,73 @@ All `/v1` endpoints require `Authorization: Bearer <token>`.
 |---|---|---|
 | `GET` | `/healthz` | Liveness check (no auth required) |
 | `GET` | `/v1/harnesses` | List harnesses, whether each is installed, and their capabilities |
-| `POST` | `/v1/sessions` | Create a session |
+| `POST` | `/v1/sessions` | Send the first input of a new session with a generated id |
+| `POST` | `/v1/sessions/{id}` | Send an input to session `{id}`, creating it on its first input |
 | `GET` | `/v1/sessions` | List sessions |
 | `GET` | `/v1/sessions/{id}` | Get a session |
-| `POST` | `/v1/sessions/{id}` | Send an input to the session |
 | `POST` | `/v1/sessions/{id}/cancel` | Interrupt the input the session is working on |
 | `GET` | `/v1/sessions/{id}/events` | SSE stream of all session events (`?after=SEQ` or `Last-Event-ID`) |
 | `DELETE` | `/v1/sessions/{id}` | Close the session, canceling any in-flight input |
 
-### Create a session
+### Send an input
+
+There is no separate step to create a session: a session is created by its
+first input.
 
 ```json
-POST /v1/sessions
+POST /v1/sessions/{id}        // or POST /v1/sessions to get a generated UUID
 {
-  "harness": "codex",                 // required: claude | codex | antigravity
-  "workdir": "/abs/path",             // optional; must be under a -root
+  "input": "Summarize this repo",     // required
+  "mode": "default",                  // default | async | stream
+
+  // Session configuration, used when this input creates the session:
+  "harness": "codex",                 // required on the first input: claude | codex | antigravity
+  "workdir": "/abs/path",             // optional; must be under a -root (default: the first root)
   "model": "gpt-5-codex",             // optional; passed through to the CLI
   "permission_mode": "accept_edits",  // default | plan | accept_edits | bypass
   "mcp_servers": { … }                // optional; see "MCP servers" below
 }
 ```
 
-The response (`201`) is the session object:
+* **First input:** if no session `{id}` exists yet, or you post to
+  `/v1/sessions`, openh creates the session from the configuration fields
+  (`harness` is required) and sends it the input. If the input or the
+  configuration is invalid, nothing is created.
+* **Later inputs:** only `input` (and `mode`) are needed. You may repeat
+  configuration fields, for example from a stateless client, but they must
+  match the session or the request fails with `409 conflict`.
+* **One harness per session:** a session stays bound to the harness its
+  first input chose, because the conversation lives inside that harness.
+  Sending `"harness"` with a different value returns `409 conflict`; start a
+  new session to use another harness.
+* **Session ids:** a generated id is a random UUID. Your own ids may be 1–128
+  letters, digits, `.`, `_` or `-`, starting with a letter or digit.
+* **Modes:**
+  * `default` (or omitted): blocks until the harness is done and returns the result.
+  * `async`: returns `202` right away with a `running` result. Poll
+    `GET /v1/sessions/{id}` (`status`, `last_result`) or watch `/events`.
+  * `stream`: responds with SSE of the session's events until the harness is
+    done with this input.
 
-| Field | Description |
-|---|---|
-| `id` | Session ID (`ses_…`); use it to send inputs |
-| `harness`, `workdir`, `model`, `permission_mode` | As configured (`workdir` with symlinks resolved) |
-| `mcp_servers` | Names of the session's MCP servers (configs are never returned) |
-| `status` | `idle`, `running` or `closed` |
-| `last_result` | Result of the most recent input (see below), once there is one |
-| `created_at`, `updated_at` | RFC 3339 timestamps |
+  Every response carries a `Location: /v1/sessions/{id}` header, so a stream
+  that created a session tells you its id up front.
+* **One input at a time:** sending another while the session is `running`
+  returns `409 busy`; `POST /v1/sessions/{id}/cancel` interrupts it.
+
+The result looks like this, and the session keeps the latest one as
+`last_result`:
+
+```json
+{
+  "session_id": "5f0c9d4e-…",
+  "status": "completed",            // running | completed | failed | canceled
+  "input": "Summarize this repo",
+  "output": "…",                    // the harness's final answer
+  "usage": { "input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500 },
+  "error": "…",                     // on failed / canceled
+  "started_at": "…", "ended_at": "…"
+}
+```
 
 `permission_mode` maps to each CLI's own flags:
 
@@ -100,15 +138,29 @@ The response (`201`) is the session object:
 
 `bypass` is rejected unless the server was started with `-allow-bypass`.
 
+### Sessions
+
+`GET /v1/sessions/{id}` (and `GET /v1/sessions`) return:
+
+| Field | Description |
+|---|---|
+| `id` | Session id |
+| `harness`, `workdir`, `model`, `permission_mode` | As configured by the first input (`workdir` with symlinks resolved) |
+| `mcp_servers` | Names of the session's MCP servers (configs are never returned) |
+| `status` | `idle`, `running` or `closed` |
+| `last_result` | Result of the most recent input |
+| `created_at`, `updated_at` | RFC 3339 timestamps |
+
 ### MCP servers
 
-Sessions can bring their own MCP servers. Use the common `mcpServers`
-shape, under the key `mcp_servers`:
+Sessions can bring their own MCP servers. Set them on the first input, using
+the common `mcpServers` shape under the key `mcp_servers`:
 
 ```json
 POST /v1/sessions
 {
   "harness": "claude",
+  "input": "Look up the deploy docs",
   "mcp_servers": {
     "docs":   { "url": "https://mcp.example.com/mcp", "headers": { "Authorization": "Bearer …" } },
     "sqlite": { "command": "sqlite-mcp-server", "args": ["/data/app.db"], "env": { "READONLY": "1" } }
@@ -127,42 +179,9 @@ POST /v1/sessions
 |---|---|---|
 | Claude Code | ✅ | `--mcp-config <temp file>`, added to your existing MCP servers |
 | Codex | ✅ | `-c mcp_servers.<name>.*` overrides |
-| Antigravity | ❌ | `agy` only reads its global `~/.gemini/config/mcp_config.json`. Sessions that set `mcp_servers` are rejected. |
+| Antigravity | ❌ | `agy` only reads its global `~/.gemini/config/mcp_config.json`. Inputs that set `mcp_servers` for it are rejected. |
 
 `GET /v1/harnesses` reports `capabilities.mcp` for each harness.
-
-### Send an input
-
-Inputs can only be sent to an existing session, by its ID:
-
-```json
-POST /v1/sessions/{id}
-{ "input": "…", "mode": "default" }
-```
-
-* `default` (or omitted): blocks until the harness is done and returns the result.
-* `async`: returns `202` right away with a `running` result. Poll
-  `GET /v1/sessions/{id}` (`status`, `last_result`) or watch `/events`.
-* `stream`: responds with SSE of the session's events until the harness is
-  done with this input.
-
-A session handles one input at a time. Sending another while it is
-`running` returns `409 busy`; `POST /v1/sessions/{id}/cancel` interrupts it.
-
-The result looks like this, and the session keeps the latest one as
-`last_result`:
-
-```json
-{
-  "session_id": "ses_…",
-  "status": "completed",            // running | completed | failed | canceled
-  "input": "Summarize this repo",
-  "output": "…",                    // the harness's final answer
-  "usage": { "input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500 },
-  "error": "…",                     // on failed / canceled
-  "started_at": "…", "ended_at": "…"
-}
-```
 
 ### Events
 
@@ -181,33 +200,26 @@ produced it:
 
 | `type` | Meaning |
 |---|---|
-| `session_status` | The session's state changed (see below) |
-| `status` | Progress on the current input (see below) |
+| `status` | The session's status changed (see below) |
 | `text` | Assistant text (a full block or a delta, depending on the harness) |
 | `thinking` | Reasoning content, when the harness exposes it |
 | `tool_use` / `tool_result` | The agent started or finished a tool call |
 | `result` | The harness's final answer |
 | `error` | The harness reported an error |
 
-`session_status` events report the session's `status`:
-
-| `status` | When |
-|---|---|
-| `running` | The session accepted an input |
-| `idle` | The harness is done; the session accepts a new input |
-| `closed` | The session was deleted or expired. This is the last event; streams end after it |
-
-`status` events bracket the work on each input:
+`status` events report every change in the session's status:
 
 | `status` | When | Other fields |
 |---|---|---|
-| `running` | The input was handed to the harness | `text` holds the input |
-| `completed` | The harness finished successfully | `text` holds the output; `usage` |
+| `running` | The session accepted an input | `text` holds the input |
+| `completed` | The harness finished the input successfully | `text` holds the output; `usage` |
 | `failed` | The harness errored or timed out | `error` holds the reason |
 | `canceled` | The input was canceled | `error` |
+| `idle` | The session accepts a new input | |
+| `closed` | The session was deleted or expired. This is the last event; streams end after it | |
 
-Sending one input produces: `session_status: running` → `status: running` →
-harness events → `status: completed` → `session_status: idle`.
+Sending one input produces: `status: running` → harness events →
+`status: completed` → `status: idle`.
 
 `raw` always holds the untouched harness event, so harness-specific details
 are never lost.

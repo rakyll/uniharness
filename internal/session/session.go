@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,8 @@ var (
 	ErrBusy            = errors.New("session is busy with another input")
 	ErrClosed          = errors.New("session is closed")
 	ErrTooManySessions = errors.New("too many sessions")
+	ErrExists          = errors.New("a session with this id already exists")
+	ErrConflict        = errors.New("conflict")
 	ErrNotRunning      = errors.New("session is not processing an input")
 	ErrInvalid         = errors.New("invalid request")
 )
@@ -52,10 +55,8 @@ const (
 
 // Lifecycle event types, in addition to the harness.EventType values.
 const (
-	// EventStatus reports progress on the current input; see StreamEvent.Status.
+	// EventStatus reports a session state change; see StreamEvent.Status.
 	EventStatus harness.EventType = "status"
-	// EventSessionStatus reports a session state change (idle, running, closed).
-	EventSessionStatus harness.EventType = "session_status"
 )
 
 // Config controls manager behaviour.
@@ -81,6 +82,9 @@ type Config struct {
 
 // CreateOptions are the user-supplied parameters for a new session.
 type CreateOptions struct {
+	// ID is the session id chosen by the client. When empty, a random UUID
+	// is generated.
+	ID             string
 	Harness        string
 	WorkDir        string
 	Model          string
@@ -108,6 +112,9 @@ type Pending struct {
 	done     chan struct{}
 }
 
+// Session returns the session the input was sent to.
+func (p *Pending) Session() *Session { return p.s }
+
 // Done is closed when the harness has finished with the input.
 func (p *Pending) Done() <-chan struct{} { return p.done }
 
@@ -125,9 +132,10 @@ func (p *Pending) Result() Result {
 type StreamEvent struct {
 	Seq  int64     `json:"seq"`
 	Time time.Time `json:"time"`
-	// Status is set on "status" events, which report progress on the current
-	// input ("running" with the input in text, then "completed", "failed" or
-	// "canceled"), and on "session_status" events (idle, running, closed).
+	// Status is set on "status" events: "running" when the session accepts
+	// an input (text holds the input); "completed", "failed" or "canceled"
+	// when the harness is done with it (text holds the output, error the
+	// reason); then "idle"; and "closed" when the session goes away.
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
 	harness.Event
@@ -229,14 +237,14 @@ func (s *Session) publishLocked(ev harness.Event) int64 {
 	return s.publishStatusLocked("", "", ev)
 }
 
-// setStatusLocked changes the session status and publishes a session_status
-// event when it actually changes. s.mu must be held.
+// setStatusLocked changes the session status and publishes a status event
+// when it actually changes. s.mu must be held.
 func (s *Session) setStatusLocked(st Status) int64 {
 	if s.status == st {
 		return 0
 	}
 	s.status = st
-	return s.publishStatusLocked(string(st), "", harness.Event{Type: EventSessionStatus})
+	return s.publishStatusLocked(string(st), "", harness.Event{Type: EventStatus})
 }
 
 // publishStatusLocked is publishLocked with a status attached. It returns
@@ -404,15 +412,24 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	id := opts.ID
+	if id == "" {
+		id = newUUID()
+	} else if !validID(id) {
+		return nil, fmt.Errorf("%w: id must be 1-128 characters of letters, digits, '.', '_' or '-' and start with a letter or digit", ErrInvalid)
+	}
 
 	now := time.Now().UTC()
 	s := &Session{
-		id: newID("ses_"), h: h, workDir: wd, model: opts.Model,
+		id: id, h: h, workDir: wd, model: opts.Model,
 		permissionMode: pm, mcpServers: mcp, status: StatusIdle,
 		createdAt: now, updatedAt: now, maxEv: m.cfg.EventBuffer, subs: map[chan StreamEvent]struct{}{},
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.sessions[s.id]; ok {
+		return nil, ErrExists
+	}
 	if len(m.sessions) >= m.cfg.MaxSessions {
 		return nil, ErrTooManySessions
 	}
@@ -514,6 +531,84 @@ func ValidateInput(input string) error {
 	return nil
 }
 
+// Input sends an input to session id, creating the session from cfg first
+// if it does not exist yet. An empty id always creates a new session with a
+// generated UUID. For an existing session, any cfg fields that are set must
+// match the session's configuration.
+func (m *Manager) Input(id string, cfg CreateOptions, input string) (*Pending, error) {
+	if err := ValidateInput(input); err != nil {
+		return nil, err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if id != "" {
+			if s, err := m.Get(id); err == nil {
+				if err := m.checkConfig(s, cfg); err != nil {
+					return nil, err
+				}
+				return m.Send(id, input)
+			}
+		}
+		if cfg.Harness == "" {
+			return nil, fmt.Errorf("%w: harness is required for the first input of a session", ErrInvalid)
+		}
+		cfg.ID = id
+		s, err := m.Create(cfg)
+		if errors.Is(err, ErrExists) {
+			continue // created concurrently by another request; send to it instead
+		}
+		if err != nil {
+			return nil, err
+		}
+		return m.Send(s.ID(), input)
+	}
+	return nil, ErrBusy
+}
+
+// checkConfig verifies that the configuration fields set in cfg agree with
+// an existing session, so clients may repeat them on every input.
+func (m *Manager) checkConfig(s *Session, cfg CreateOptions) error {
+	mismatch := func(field string) error {
+		return fmt.Errorf("%w: session %q already exists with a different %s", ErrConflict, s.id, field)
+	}
+	// A session is bound to the harness it started with for its whole life:
+	// conversation state lives inside that harness and cannot move.
+	if cfg.Harness != "" && cfg.Harness != s.h.Name() {
+		return fmt.Errorf("%w: session %q uses harness %q and cannot switch to %q; start a new session instead",
+			ErrConflict, s.id, s.h.Name(), cfg.Harness)
+	}
+	if cfg.WorkDir != "" {
+		wd, err := m.ResolveWorkDir(cfg.WorkDir)
+		if err != nil {
+			return err
+		}
+		if wd != s.workDir {
+			return mismatch("workdir")
+		}
+	}
+	if cfg.Model != "" && cfg.Model != s.model {
+		return mismatch("model")
+	}
+	if cfg.PermissionMode != "" {
+		pm, err := harness.ParsePermissionMode(cfg.PermissionMode)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		if pm != s.permissionMode {
+			return mismatch("permission_mode")
+		}
+	}
+	if cfg.MCPServers != nil {
+		mcp, err := harness.ValidateMCPServers(cfg.MCPServers, m.cfg.AllowMCPStdio)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		if !reflect.DeepEqual(mcp, s.mcpServers) {
+			return mismatch("mcp_servers")
+		}
+	}
+	return nil
+}
+
 // Send hands an input to the session's harness and returns immediately. Use
 // Pending.Done to wait for the harness to finish.
 func (m *Manager) Send(id, input string) (*Pending, error) {
@@ -543,8 +638,8 @@ func (m *Manager) Send(id, input string) (*Pending, error) {
 	}
 	s.last = res
 	s.cancel = cancel
-	p.firstSeq = s.setStatusLocked(StatusRunning)
-	s.publishStatusLocked(string(ResultRunning), "", harness.Event{Type: EventStatus, Text: input})
+	s.status = StatusRunning
+	p.firstSeq = s.publishStatusLocked(string(StatusRunning), "", harness.Event{Type: EventStatus, Text: input})
 	s.mu.Unlock()
 
 	m.wg.Add(1)
@@ -648,10 +743,33 @@ func (m *Manager) reapIdle(now time.Time) {
 	}
 }
 
-func newID(prefix string) string {
+// validID reports whether a client-chosen session id is acceptable. Ids
+// appear in URL paths and logs, so only a conservative character set is
+// allowed.
+func validID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i, r := range id {
+		alnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if i == 0 && !alnum {
+			return false
+		}
+		if !alnum && r != '-' && r != '_' && r != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// newUUID returns a random (version 4) UUID.
+func newUUID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		panic("crypto/rand failed: " + err.Error())
 	}
-	return prefix + hex.EncodeToString(b[:])
+	b[6] = b[6]&0x0f | 0x40 // version 4
+	b[8] = b[8]&0x3f | 0x80 // RFC 4122 variant
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }

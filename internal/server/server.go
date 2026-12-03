@@ -52,7 +52,7 @@ func New(mgr *session.Manager, cfg Config) (*Server, error) {
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /v1/harnesses", s.listHarnesses)
-	api.HandleFunc("POST /v1/sessions", s.createSession)
+	api.HandleFunc("POST /v1/sessions", s.sendInput)
 	api.HandleFunc("GET /v1/sessions", s.listSessions)
 	api.HandleFunc("GET /v1/sessions/{id}", s.getSession)
 	api.HandleFunc("DELETE /v1/sessions/{id}", s.deleteSession)
@@ -99,32 +99,6 @@ func (s *Server) listHarnesses(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"harnesses": out})
 }
 
-type createSessionRequest struct {
-	Harness        string                       `json:"harness"`
-	WorkDir        string                       `json:"workdir"`
-	Model          string                       `json:"model"`
-	PermissionMode string                       `json:"permission_mode"`
-	MCPServers     map[string]harness.MCPServer `json:"mcp_servers"`
-}
-
-func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
-	var req createSessionRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	sess, err := s.mgr.Create(session.CreateOptions{
-		Harness: req.Harness, WorkDir: req.WorkDir, Model: req.Model,
-		PermissionMode: req.PermissionMode,
-		MCPServers:     req.MCPServers,
-	})
-	if err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	w.Header().Set("Location", "/v1/sessions/"+sess.ID())
-	writeJSON(w, http.StatusCreated, sess.Info())
-}
-
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.mgr.List()})
 }
@@ -146,17 +120,28 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-type sendInputRequest struct {
+// inputRequest sends an input to a session. The session is created on its
+// first input, from the configuration fields; on later inputs those fields
+// may be omitted, and must match the session if present.
+type inputRequest struct {
 	Input string `json:"input"`
 	// Mode selects how the response is delivered:
 	//   "default" (or empty) block until the harness is done and return the result
 	//   "async"   return 202 immediately; poll the session or watch /events
 	//   "stream"  respond with a Server-Sent Events stream until the harness is done
 	Mode string `json:"mode"`
+
+	Harness        string                       `json:"harness"`
+	WorkDir        string                       `json:"workdir"`
+	Model          string                       `json:"model"`
+	PermissionMode string                       `json:"permission_mode"`
+	MCPServers     map[string]harness.MCPServer `json:"mcp_servers"`
 }
 
+// sendInput handles POST /v1/sessions (new session with a generated id) and
+// POST /v1/sessions/{id} (existing session, or a new one with that id).
 func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
-	var req sendInputRequest
+	var req inputRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -166,18 +151,16 @@ func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", `mode must be "default", "async" or "stream"`)
 		return
 	}
-	id := r.PathValue("id")
-	sess, err := s.mgr.Get(id)
+	p, err := s.mgr.Input(r.PathValue("id"), session.CreateOptions{
+		Harness: req.Harness, WorkDir: req.WorkDir, Model: req.Model,
+		PermissionMode: req.PermissionMode, MCPServers: req.MCPServers,
+	}, req.Input)
 	if err != nil {
 		s.writeSessionError(w, err)
 		return
 	}
-	p, err := s.mgr.Send(id, req.Input)
-	if err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	w.Header().Set("Location", "/v1/sessions/"+id)
+	sess := p.Session()
+	w.Header().Set("Location", "/v1/sessions/"+sess.ID())
 	switch req.Mode {
 	case "async":
 		writeJSON(w, http.StatusAccepted, p.Result())
@@ -231,10 +214,14 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request) {
 // at a time, so every event in that range belongs to this input.
 func (s *Server) streamInput(w http.ResponseWriter, r *http.Request, sess *session.Session, p *session.Pending) {
 	s.sse(w, r, sess, p.FirstSeq()-1, func(ev session.StreamEvent) (send, stop bool) {
-		if ev.Type == session.EventSessionStatus && ev.Status == string(session.StatusClosed) {
+		if ev.Type != session.EventStatus {
+			return true, false
+		}
+		switch ev.Status {
+		case string(session.ResultCompleted), string(session.ResultFailed), string(session.ResultCanceled), string(session.StatusClosed):
 			return true, true
 		}
-		return true, ev.Type == session.EventStatus && ev.Status != string(session.ResultRunning)
+		return true, false
 	})
 }
 
@@ -352,6 +339,8 @@ func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusGone, "closed", err.Error())
 	case errors.Is(err, session.ErrNotRunning):
 		writeError(w, http.StatusConflict, "not_running", err.Error())
+	case errors.Is(err, session.ErrConflict):
+		writeError(w, http.StatusConflict, "conflict", strings.TrimPrefix(err.Error(), "conflict: "))
 	case errors.Is(err, session.ErrTooManySessions):
 		writeError(w, http.StatusServiceUnavailable, "too_many_sessions", err.Error())
 	case errors.Is(err, session.ErrInvalid):
