@@ -7,7 +7,7 @@
 #
 #   scripts/demo.sh                    # pick the first installed harness
 #   HARNESS=claude scripts/demo.sh     # or choose one: claude | codex | antigravity
-#   BASE=http://127.0.0.1:7777 OPENH_TOKEN=... scripts/demo.sh   # use a running server
+#   BASE=http://127.0.0.1:7777 scripts/demo.sh   # use a running server
 #
 # Requires: go (unless BASE is set), curl, python3.
 set -euo pipefail
@@ -25,8 +25,9 @@ show() { printf "%s$ %s%s\n" "$G" "$*" "$R" >&2; }
 api() {
 	local method=$1 path=$2 body=${3:-}
 	show "curl -X $method $path${body:+ -d '$body'}"
-	local args=(-sS -X "$method" -H "Authorization: Bearer $TOKEN" -w '\nHTTP %{http_code}\n')
-	[ -n "$body" ] && args+=(-H 'Content-Type: application/json' -d "$body")
+	local args=(-sS -X "$method" -w '\nHTTP %{http_code}\n')
+	[ "$method" = POST ] && args+=(-H 'Content-Type: application/json')
+	[ -n "$body" ] && args+=(-d "$body")
 	curl "${args[@]}" "$BASE$path"
 }
 
@@ -53,36 +54,39 @@ if [ -z "${BASE:-}" ]; then
 	step "Starting openh"
 	ROOT=$(mktemp -d /tmp/openh-demo.XXXXXX)
 	PORT=$((20000 + RANDOM % 20000))
-	TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 	BASE=http://127.0.0.1:$PORT
 	go install ./cmd/openh
 	GOBIN=$(go env GOBIN)
 	OPENH=${GOBIN:-$(go env GOPATH)/bin}/openh
-	OPENH_TOKEN=$TOKEN "$OPENH" -addr 127.0.0.1:$PORT -root "$ROOT" -allow-mcp-stdio 2>"$ROOT/.openh.log" &
+	"$OPENH" -addr 127.0.0.1:$PORT -root "$ROOT" -allow-mcp-stdio 2>"$ROOT/.openh.log" &
 	SERVER_PID=$!
 	trap 'kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$ROOT"' EXIT
 	for _ in $(seq 50); do curl -sf "$BASE/healthz" >/dev/null && break; sleep 0.1; done
 	note "openh -addr 127.0.0.1:$PORT -root $ROOT -allow-mcp-stdio   (log: $ROOT/.openh.log)"
 else
-	TOKEN=${OPENH_TOKEN:?set OPENH_TOKEN when using BASE}
+	:
 	ROOT=""
 fi
 
 # ---- 1. health and auth ----------------------------------------------------------
-step "1. Health check (no auth needed)"
+step "1. Health check"
 show "curl $BASE/healthz"
 curl -sS "$BASE/healthz"
 
-step "2. Every /v1 call needs the bearer token"
-show "curl $BASE/v1/sessions   # no token"
-curl -sS -w 'HTTP %{http_code}\n' "$BASE/v1/sessions"
+step "2. No token needed, but web pages are kept out"
+note "Requests under a foreign Host name (DNS rebinding) are rejected:"
+show "curl -H 'Host: evil.example' $BASE/v1/sessions"
+curl -sS -H 'Host: evil.example' -w 'HTTP %{http_code}\n' "$BASE/v1/sessions"
+note "POSTs must be JSON, which web pages cannot send cross-site:"
+show "curl -H 'Content-Type: text/plain' -d '{...}' $BASE/v1/sessions"
+curl -sS -H 'Content-Type: text/plain' -d '{"harness":"x","input":"hi"}' -w 'HTTP %{http_code}\n' "$BASE/v1/sessions"
 
 # ---- 2. harnesses ------------------------------------------------------------------
 step "3. List harnesses, whether each is installed, and their capabilities"
 api GET /v1/harnesses
 
 if [ -z "${HARNESS:-}" ]; then
-	HARNESS=$(curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/v1/harnesses" | python3 -c '
+	HARNESS=$(curl -sS "$BASE/v1/harnesses" | python3 -c '
 import sys, json
 hs = [h["name"] for h in json.load(sys.stdin)["harnesses"] if h["available"]]
 print(hs[0] if hs else "")')
@@ -102,12 +106,12 @@ api GET "/v1/sessions/$SID"
 step "6. Follow-up input in stream mode: only the session id is needed"
 note "The session resumes the same harness conversation, so it remembers 42."
 show "curl -N -X POST /v1/sessions/$SID -d '{\"input\":\"...\",\"mode\":\"stream\"}'"
-curl -sSN -H "Authorization: Bearer $TOKEN" \
+curl -sSN -H 'Content-Type: application/json' \
 	-d '{"input":"What number did I ask you to remember? Reply with just the number.","mode":"stream"}' \
 	"$BASE/v1/sessions/$SID" | sse
 
-step "7. Send an input in async mode: returns 202 immediately"
-api POST "/v1/sessions/$SID" '{"input":"Write a long, detailed essay about the history of computing, at least 1500 words.","mode":"async"}'
+step "7. Send an input in background mode: returns 202 immediately"
+api POST "/v1/sessions/$SID" '{"input":"Write a long, detailed essay about the history of computing, at least 1500 words.","mode":"background"}'
 
 step "8. One input at a time: another input gets 409 while the session is running"
 api POST "/v1/sessions/$SID" '{"input":"hello"}'
@@ -119,7 +123,7 @@ step "10. Cancel the in-flight input"
 sleep 2
 api POST "/v1/sessions/$SID/cancel"
 for _ in $(seq 100); do
-	ST=$(curl -sS -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions/$SID" | json status)
+	ST=$(curl -sS "$BASE/v1/sessions/$SID" | json status)
 	[ "$ST" != running ] && break
 	sleep 0.2
 done
@@ -130,7 +134,7 @@ api GET "/v1/sessions/$SID"
 step "12. Replay the whole session event log (resumable with ?after=SEQ)"
 note "status = session status changes; the rest come from the harness."
 show "curl -N /v1/sessions/$SID/events?after=0"
-curl -sSN --max-time 3 -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null | sse || true
+curl -sSN --max-time 3 "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null | sse || true
 
 step "13. Choose your own session id: the first input to an unknown id creates it"
 api POST /v1/sessions/demo-build-42 "{\"harness\":\"$HARNESS\",\"permission_mode\":\"plan\",\"input\":\"Reply with just the word ready.\"}" |
@@ -166,9 +170,9 @@ api PUT /v1/sessions
 # ---- 6. teardown -------------------------------------------------------------------
 step "16. Delete the session: watchers get status closed"
 show "curl -N /v1/sessions/$SID/events?after=<latest>  (in the background)"
-LAST=$(curl -sSN --max-time 2 -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null |
+LAST=$(curl -sSN --max-time 2 "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null |
 	sed -n 's/^id: //p' | tail -1 || true)
-curl -sSN -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions/$SID/events?after=${LAST:-0}" | sse &
+curl -sSN "$BASE/v1/sessions/$SID/events?after=${LAST:-0}" | sse &
 WATCH=$!
 sleep 0.5
 api DELETE "/v1/sessions/$SID"

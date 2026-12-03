@@ -23,8 +23,6 @@ const maxBodyBytes = 2 << 20 // inputs are capped at 1 MiB; leave headroom for J
 
 // Config configures the HTTP server.
 type Config struct {
-	// Token is the required bearer token. Must be non-empty.
-	Token string
 	// RateLimit is requests/second allowed per client IP (burst = 2x, min 10).
 	RateLimit float64
 	Logger    *slog.Logger
@@ -33,7 +31,6 @@ type Config struct {
 // Server is the openh HTTP API.
 type Server struct {
 	mgr     *session.Manager
-	token   string
 	log     *slog.Logger
 	limiter *limiter
 	handler http.Handler
@@ -41,14 +38,11 @@ type Server struct {
 
 // New builds the API handler.
 func New(mgr *session.Manager, cfg Config) (*Server, error) {
-	if cfg.Token == "" {
-		return nil, errors.New("server: a bearer token is required")
-	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	burst := max(10, int(cfg.RateLimit*2))
-	s := &Server{mgr: mgr, token: cfg.Token, log: cfg.Logger, limiter: newLimiter(cfg.RateLimit, burst)}
+	s := &Server{mgr: mgr, log: cfg.Logger, limiter: newLimiter(cfg.RateLimit, burst)}
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /v1/harnesses", s.listHarnesses)
@@ -61,13 +55,13 @@ func New(mgr *session.Manager, cfg Config) (*Server, error) {
 	api.HandleFunc("GET /v1/sessions/{id}/events", s.streamEvents)
 
 	root := http.NewServeMux()
-	root.HandleFunc("GET /healthz", s.health) // unauthenticated liveness probe
-	root.Handle("/v1/", s.auth(api))
+	root.HandleFunc("GET /healthz", s.health)
+	root.Handle("/v1/", api)
 	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 	})
 
-	s.handler = s.recoverer(s.logRequests(securityHeaders(s.rateLimit(jsonErrors(root)))))
+	s.handler = s.recoverer(s.logRequests(securityHeaders(s.rateLimit(localOnly(jsonErrors(root))))))
 	return s, nil
 }
 
@@ -126,9 +120,9 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 type inputRequest struct {
 	Input string `json:"input"`
 	// Mode selects how the response is delivered:
-	//   "default" (or empty) block until the harness is done and return the result
-	//   "async"   return 202 immediately; poll the session or watch /events
-	//   "stream"  respond with a Server-Sent Events stream until the harness is done
+	//   "default"    (or empty) block until the harness is done and return the result
+	//   "background" return 202 immediately; poll the session or watch /events
+	//   "stream"     respond with a Server-Sent Events stream until the harness is done
 	Mode string `json:"mode"`
 
 	Harness        string                       `json:"harness"`
@@ -146,9 +140,9 @@ func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.Mode {
-	case "", "default", "async", "stream":
+	case "", "default", "background", "stream":
 	default:
-		writeError(w, http.StatusBadRequest, "invalid_request", `mode must be "default", "async" or "stream"`)
+		writeError(w, http.StatusBadRequest, "invalid_request", `mode must be "default", "background" or "stream"`)
 		return
 	}
 	p, err := s.mgr.Input(r.PathValue("id"), session.CreateOptions{
@@ -162,7 +156,7 @@ func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
 	sess := p.Session()
 	w.Header().Set("Location", "/v1/sessions/"+sess.ID())
 	switch req.Mode {
-	case "async":
+	case "background":
 		writeJSON(w, http.StatusAccepted, p.Result())
 	case "stream":
 		s.streamInput(w, r, sess, p)

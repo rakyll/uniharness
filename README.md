@@ -1,4 +1,4 @@
-# openh — Open Harness
+# openh
 
 **openh** is an open source server that wraps popular coding-agent harnesses
 behind a single, session-based HTTP API. Run Claude Code, OpenAI Codex, and the
@@ -19,31 +19,29 @@ resumes it on every input, so a session works as one continuous conversation.
 go install github.com/rakyll/openh/cmd/openh@latest   # or `go install ./cmd/openh` from a checkout
 
 # Sessions may only use workdirs under the given roots (default: cwd).
-OPENH_TOKEN=$(openssl rand -hex 32) openh -root ~/src
+openh -root ~/src
 ```
 
-If `OPENH_TOKEN` is not set, openh generates a token and stores it at
-`~/.config/openh/token` (mode 0600).
+The API has no authentication: anyone who can reach the port can run agents
+on your machine. Keep openh on loopback (the default). See
+[Security model](#security-model).
 
 ```sh
-TOKEN=$(cat ~/.config/openh/token)
-H="Authorization: Bearer $TOKEN"
-
 # The first input creates the session. Without an id in the URL, openh
 # generates a UUID and returns it as session_id.
-curl -s -H "$H" -d '{"harness":"claude","workdir":"/Users/me/src/app","input":"Summarize this repo"}' \
+curl -s --json '{"harness":"claude","workdir":"/Users/me/src/app","input":"Summarize this repo"}' \
   localhost:7777/v1/sessions
 # → {"session_id":"5f0c9d4e-…","status":"completed","input":"…","output":"…",…}
 
 # Or pick the session id yourself
-curl -s -H "$H" -d '{"harness":"claude","input":"Summarize this repo"}' \
+curl -s --json '{"harness":"claude","input":"Summarize this repo"}' \
   localhost:7777/v1/sessions/my-app
 
 # Follow-up inputs only need the session id
-curl -s -H "$H" -d '{"input":"Now add tests"}' localhost:7777/v1/sessions/my-app
+curl -s --json '{"input":"Now add tests"}' localhost:7777/v1/sessions/my-app
 
 # Or stream the harness's events while it works
-curl -N -H "$H" -d '{"input":"Run the tests","mode":"stream"}' localhost:7777/v1/sessions/my-app
+curl -N --json '{"input":"Run the tests","mode":"stream"}' localhost:7777/v1/sessions/my-app
 ```
 
 See [`scripts/demo.sh`](scripts/demo.sh) for a guided tour of every feature.
@@ -53,7 +51,8 @@ an installed harness (`HARNESS=claude|codex|antigravity`), then cleans up.
 
 ## API
 
-All `/v1` endpoints require `Authorization: Bearer <token>`.
+There is no authentication. POST requests must use `Content-Type: application/json`
+(`curl --json` sets it), and the `Host` header must be `localhost` or an IP address.
 
 | Method | Path | Description |
 |---|---|---|
@@ -76,7 +75,7 @@ first input.
 POST /v1/sessions/{id}        // or POST /v1/sessions to get a generated UUID
 {
   "input": "Summarize this repo",     // required
-  "mode": "default",                  // default | async | stream
+  "mode": "default",                  // default | background | stream
 
   // Session configuration, used when this input creates the session:
   "harness": "codex",                 // required on the first input: claude | codex | antigravity
@@ -102,7 +101,7 @@ POST /v1/sessions/{id}        // or POST /v1/sessions to get a generated UUID
   letters, digits, `.`, `_` or `-`, starting with a letter or digit.
 * **Modes:**
   * `default` (or omitted): blocks until the harness is done and returns the result.
-  * `async`: returns `202` right away with a `running` result. Poll
+  * `background`: returns `202` right away with a `running` result. Poll
     `GET /v1/sessions/{id}` (`status`, `last_result`) or watch `/events`.
   * `stream`: responds with SSE of the session's events until the harness is
     done with this input.
@@ -228,7 +227,7 @@ are never lost.
 
 | Flag | Default | |
 |---|---|---|
-| `-addr` | `127.0.0.1:7777` | Listen address |
+| `-addr` | `127.0.0.1:7777` | Listen address. Keep it on loopback: the API has no authentication |
 | `-root` | cwd | Allowed workdir root (repeatable) |
 | `-allow-bypass` | `false` | Allow `permission_mode: bypass` |
 | `-allow-mcp-stdio` | `false` | Allow sessions to configure stdio MCP servers |
@@ -236,7 +235,6 @@ are never lost.
 | `-idle-ttl` | `24h` | Close sessions idle for longer than this |
 | `-input-timeout` | `30m` | Maximum time a harness may spend on one input |
 | `-rate-limit` | `20` | Requests per second per client IP |
-| `-token-file` | `~/.config/openh/token` | Bearer token file (`$OPENH_TOKEN` takes precedence) |
 | `-tls-cert`, `-tls-key` | | Serve HTTPS |
 | `-claude-bin`, `-codex-bin`, `-agy-bin` | PATH | Override harness binaries |
 
@@ -245,13 +243,19 @@ runs openh. openh passes its environment through to them.
 
 ## Security model
 
-openh hands a coding agent access to your machine, so treat its token like
-an SSH key.
+openh hands coding agents access to your machine, and its API has **no
+authentication**. Anything that can reach the port can send inputs, so only
+run it where everyone who can reach it is trusted.
 
-* **Authentication:** every API call needs the bearer token. Tokens are
-  compared in constant time and are never logged.
-* **Loopback by default:** if you bind to a non-loopback address without TLS,
-  openh logs a warning.
+* **Loopback by default:** openh listens on `127.0.0.1`. Binding to any other
+  address logs a warning.
+* **Web pages are kept out:** requests whose `Host` is not `localhost` or an IP
+  address are rejected, which stops DNS rebinding. POSTs must be
+  `application/json`, which browsers cannot send cross-site without a CORS
+  preflight that openh never approves, so pages cannot start or cancel work.
+  No CORS headers are sent, so pages cannot read responses either.
+* **Not protected:** other local users and processes on the machine, and
+  anyone who can reach a non-loopback address.
 * **No shell:** harnesses are started with `execve` from a fixed set of
   binaries. Inputs go to the CLI on stdin, after `--`, or bound to
   `--print=`, so an input can never be read as a flag. Model and session IDs

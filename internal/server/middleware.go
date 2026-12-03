@@ -1,8 +1,7 @@
 package server
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -29,7 +28,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		// Never log headers or bodies: they contain the bearer token and inputs.
+		// Never log headers or bodies: they contain inputs.
 		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status,
 			"dur", time.Since(start).Round(time.Millisecond), "remote", clientIP(r))
 	})
@@ -68,26 +67,43 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// auth enforces "Authorization: Bearer <token>". Tokens are compared via
-// their SHA-256 digests in constant time.
-func (s *Server) auth(next http.Handler) http.Handler {
-	want := sha256.Sum256([]byte(s.token))
+// localOnly protects the API from web pages, since it has no
+// authentication of its own:
+//
+//   - The Host header must be "localhost" or an IP address. A DNS rebinding
+//     attack reaches the server under the attacker's domain name, so it is
+//     rejected.
+//   - POST requests must be sent as application/json. Browsers cannot send
+//     that cross-site without a CORS preflight, which this server never
+//     approves, so web pages cannot start or cancel work.
+//
+// TODO(security): this does not stop other local users or processes; the
+// API is unauthenticated, so only expose it where everyone who can reach
+// the port is trusted.
+func localOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		const prefix = "Bearer "
-		h := r.Header.Get("Authorization")
-		if len(h) <= len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="openh"`)
-			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+		if !allowedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "forbidden_host", "Host must be localhost or an IP address")
 			return
 		}
-		got := sha256.Sum256([]byte(h[len(prefix):]))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="openh"`)
-			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
-			return
+		if r.Method == http.MethodPost {
+			mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mt != "application/json" {
+				writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func allowedHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil
 }
 
 func (s *Server) rateLimit(next http.Handler) http.Handler {

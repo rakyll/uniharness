@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -38,14 +35,13 @@ func main() {
 
 func run() error {
 	var (
-		addr         = flag.String("addr", "127.0.0.1:7777", "listen address (keep on loopback unless you add TLS)")
+		addr         = flag.String("addr", "127.0.0.1:7777", "listen address; the API has no authentication, so keep it on loopback")
 		allowBypass  = flag.Bool("allow-bypass", false, `allow sessions with permission_mode "bypass" (agents run tools without approval)`)
 		allowStdio   = flag.Bool("allow-mcp-stdio", false, "allow sessions to configure stdio MCP servers (runs arbitrary local commands)")
 		maxSessions  = flag.Int("max-sessions", 100, "maximum number of live sessions")
 		idleTTL      = flag.Duration("idle-ttl", 24*time.Hour, "close sessions idle for longer than this")
 		inputTimeout = flag.Duration("input-timeout", 30*time.Minute, "maximum time a harness may spend on one input")
 		rateLimit    = flag.Float64("rate-limit", 20, "requests per second per client IP (0 disables)")
-		tokenFile    = flag.String("token-file", "", "file holding the bearer token (default: $OPENH_TOKEN, else ~/.config/openh/token)")
 		tlsCert      = flag.String("tls-cert", "", "TLS certificate file")
 		tlsKey       = flag.String("tls-key", "", "TLS key file")
 		claudeBin    = flag.String("claude-bin", "", "path to the claude binary (default: PATH lookup)")
@@ -65,11 +61,6 @@ func run() error {
 			return err
 		}
 		roots = append(roots, wd)
-	}
-
-	token, err := loadToken(*tokenFile, log)
-	if err != nil {
-		return err
 	}
 
 	reg := harness.NewRegistry(
@@ -94,15 +85,15 @@ func run() error {
 	}
 	defer mgr.Shutdown()
 
-	api, err := server.New(mgr, server.Config{Token: token, RateLimit: *rateLimit, Logger: log})
+	api, err := server.New(mgr, server.Config{RateLimit: *rateLimit, Logger: log})
 	if err != nil {
 		return err
 	}
 
 	useTLS := *tlsCert != "" || *tlsKey != ""
-	if host, _, err := net.SplitHostPort(*addr); err == nil && !isLoopback(host) && !useTLS {
+	if host, _, err := net.SplitHostPort(*addr); err == nil && !isLoopback(host) {
 		// TODO(security): consider refusing to start instead of warning.
-		log.Warn("listening on a non-loopback address without TLS; bearer tokens and inputs travel in cleartext", "addr", *addr)
+		log.Warn("listening on a non-loopback address: the API has no authentication, so anyone who can reach it can run agents on this machine", "addr", *addr)
 	}
 
 	srv := &http.Server{
@@ -150,51 +141,4 @@ func isLoopback(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-// loadToken resolves the API bearer token: $OPENH_TOKEN, then -token-file,
-// then ~/.config/openh/token. If none exists, a random token is generated
-// and stored with 0600 permissions. The token itself is never logged.
-func loadToken(path string, log *slog.Logger) (string, error) {
-	if t := strings.TrimSpace(os.Getenv("OPENH_TOKEN")); t != "" {
-		if len(t) < 16 {
-			return "", errors.New("OPENH_TOKEN must be at least 16 characters")
-		}
-		return t, nil
-	}
-	if path == "" {
-		dir := os.Getenv("XDG_CONFIG_HOME")
-		if dir == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-			dir = filepath.Join(home, ".config")
-		}
-		path = filepath.Join(dir, "openh", "token")
-	}
-	if b, err := os.ReadFile(path); err == nil {
-		t := strings.TrimSpace(string(b))
-		if len(t) < 16 {
-			return "", fmt.Errorf("token in %s must be at least 16 characters", path)
-		}
-		return t, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	t := hex.EncodeToString(b[:])
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(path, []byte(t+"\n"), 0o600); err != nil {
-		return "", err
-	}
-	log.Warn("generated a new API token", "path", path)
-	// TODO(security): for production deployments supply the token via a
-	// secret manager (OPENH_TOKEN) instead of a file on disk.
-	return t, nil
 }
