@@ -22,7 +22,7 @@ type echoHarness struct{}
 func (echoHarness) Name() string                       { return "echo" }
 func (echoHarness) DisplayName() string                { return "Echo" }
 func (echoHarness) Binary() (string, error)            { return "/bin/echo", nil }
-func (echoHarness) Capabilities() harness.Capabilities { return harness.Capabilities{} }
+func (echoHarness) Capabilities() harness.Capabilities { return harness.Capabilities{Approvals: true} }
 func (echoHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
 	emit(harness.Event{Type: harness.EventSession, NativeID: "n1"})
 	emit(harness.Event{Type: harness.EventText, Text: req.Prompt})
@@ -150,7 +150,7 @@ func TestSessionFlow(t *testing.T) {
 		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
 	}
 	// ...may repeat matching configuration...
-	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"agent":"echo","permission_mode":"plan","input":"same"}`); r.StatusCode != 200 {
+	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"agent":"echo","permission_mode":"ask","input":"same"}`); r.StatusCode != 200 {
 		t.Fatalf("matching config = %d %v", r.StatusCode, m)
 	}
 	// ...but must not change it.
@@ -291,6 +291,12 @@ func TestBackgroundMode(t *testing.T) {
 	}
 }
 
+// noAskHarness is an echoHarness that cannot ask for permission.
+type noAskHarness struct{ echoHarness }
+
+func (noAskHarness) Name() string                       { return "noask" }
+func (noAskHarness) Capabilities() harness.Capabilities { return harness.Capabilities{} }
+
 type askingHarness struct{}
 
 func (askingHarness) Name() string            { return "asker" }
@@ -310,7 +316,7 @@ func (askingHarness) Run(ctx context.Context, req harness.Request, emit func(har
 func TestPermissionAPI(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	mgr, err := session.NewManager(session.Config{AllowedRoots: []string{t.TempDir()}, Logger: log},
-		harness.NewRegistry(askingHarness{}, echoHarness{}))
+		harness.NewRegistry(askingHarness{}, noAskHarness{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,8 +324,11 @@ func TestPermissionAPI(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	t.Cleanup(func() { ts.Close(); mgr.Shutdown() })
 
-	if r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","permission_mode":"ask","input":"x"}`); r.StatusCode != 400 {
+	if r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"noask","permission_mode":"ask","input":"x"}`); r.StatusCode != 400 {
 		t.Fatalf("ask on harness without approvals = %d %v", r.StatusCode, m)
+	}
+	if r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"noask","input":"x"}`); r.StatusCode != 400 || !strings.Contains(fmt.Sprint(m), "accept_edits") {
+		t.Fatalf("default mode on harness without approvals = %d %v", r.StatusCode, m)
 	}
 	if _, m := do(t, ts, "GET", "/v1/agents", ""); !strings.Contains(fmt.Sprint(m), "approvals:true") {
 		t.Fatalf("agents = %v", m)
@@ -392,12 +401,15 @@ func TestSessionEnvAPI(t *testing.T) {
 	}
 }
 
-func TestDefaultPermissionModeIsPlan(t *testing.T) {
+func TestDefaultPermissionModeIsAsk(t *testing.T) {
 	ts := newTestServer(t)
-	if r, m := do(t, ts, "POST", "/v1/sessions/planned", `{"agent":"echo","input":"hi"}`); r.StatusCode != 200 {
+	if r, m := do(t, ts, "POST", "/v1/sessions/asked", `{"agent":"echo","input":"hi"}`); r.StatusCode != 200 {
 		t.Fatalf("first input = %d %v", r.StatusCode, m)
 	}
-	if _, m := do(t, ts, "GET", "/v1/sessions/planned", ""); m["permission_mode"] != "plan" {
-		t.Fatalf("permission_mode = %v, want plan", m["permission_mode"])
+	if _, m := do(t, ts, "GET", "/v1/sessions/asked", ""); m["permission_mode"] != "ask" {
+		t.Fatalf("permission_mode = %v, want ask", m["permission_mode"])
+	}
+	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","permission_mode":"plan","input":"hi"}`); r.StatusCode != 400 {
+		t.Fatalf("plan mode = %d, want 400", r.StatusCode)
 	}
 }

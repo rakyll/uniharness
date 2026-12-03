@@ -22,10 +22,12 @@ type fakeHarness struct {
 	reqs  chan harness.Request
 }
 
-func (f *fakeHarness) Name() string                       { return "fake" }
-func (f *fakeHarness) DisplayName() string                { return "Fake" }
-func (f *fakeHarness) Binary() (string, error)            { return "/bin/true", nil }
-func (f *fakeHarness) Capabilities() harness.Capabilities { return harness.Capabilities{MCP: true} }
+func (f *fakeHarness) Name() string            { return "fake" }
+func (f *fakeHarness) DisplayName() string     { return "Fake" }
+func (f *fakeHarness) Binary() (string, error) { return "/bin/true", nil }
+func (f *fakeHarness) Capabilities() harness.Capabilities {
+	return harness.Capabilities{MCP: true, Approvals: true}
+}
 func (f *fakeHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
 	if f.reqs != nil {
 		f.reqs <- req
@@ -278,7 +280,7 @@ func TestInputCreatesSession(t *testing.T) {
 	}
 	<-p2.Done()
 	// Matching config is fine, a different one is a conflict.
-	if p3, err := m.Input(id, CreateOptions{Agent: "fake", PermissionMode: "plan"}, "x"); err != nil {
+	if p3, err := m.Input(id, CreateOptions{Agent: "fake", PermissionMode: "ask"}, "x"); err != nil {
 		t.Fatalf("matching config: %v", err)
 	} else {
 		<-p3.Done()
@@ -352,17 +354,30 @@ func waitPending(t *testing.T, s *Session) PermissionInfo {
 	return PermissionInfo{}
 }
 
+// noApprovalsHarness is a fakeHarness that cannot ask for permission.
+type noApprovalsHarness struct{ fakeHarness }
+
+func (noApprovalsHarness) Name() string                       { return "noask" }
+func (noApprovalsHarness) Capabilities() harness.Capabilities { return harness.Capabilities{} }
+
 func TestPermissionApprovals(t *testing.T) {
 	root := t.TempDir()
-	m, err := NewManager(Config{AllowedRoots: []string{root}}, harness.NewRegistry(askingHarness{}, &fakeHarness{}))
+	m, err := NewManager(Config{AllowedRoots: []string{root}}, harness.NewRegistry(askingHarness{}, &noApprovalsHarness{}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Shutdown)
 
-	// "ask" needs a harness that supports approvals.
-	if _, err := m.Input("", CreateOptions{Agent: "fake", PermissionMode: "ask"}, "x"); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("ask on fake harness err = %v", err)
+	// "ask", explicit or by default, needs a harness that supports approvals.
+	for _, mode := range []string{"ask", ""} {
+		if _, err := m.Input("", CreateOptions{Agent: "noask", PermissionMode: mode}, "x"); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("mode %q on a harness without approvals: err = %v", mode, err)
+		}
+	}
+	if p, err := m.Input("", CreateOptions{Agent: "noask", PermissionMode: "accept_edits"}, "x"); err != nil {
+		t.Fatalf("accept_edits on a harness without approvals: %v", err)
+	} else {
+		<-p.Done()
 	}
 
 	for _, allow := range []bool{true, false} {

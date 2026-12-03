@@ -28,8 +28,6 @@ func (c *Codex) args(req Request) []string {
 		args = append(args, "-m", req.Model)
 	}
 	switch req.PermissionMode {
-	case PermissionPlan:
-		args = append(args, "--sandbox", "read-only")
 	case PermissionAcceptEdits:
 		args = append(args, "--full-auto")
 	case PermissionBypass:

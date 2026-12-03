@@ -78,7 +78,7 @@ leave these out:
 | `agent` | `claude`, `codex` or `antigravity`. Required on the first input. |
 | `workdir` | Directory to work in, under `-root`. |
 | `model` | Model name, passed to the agent. |
-| `permission_mode` | `plan` (default), `accept_edits`, `ask` or `bypass`. |
+| `permission_mode` | `ask` (default), `accept_edits` or `bypass`. |
 | `env` | Environment variables for the agent, e.g. API keys. |
 | `mcp_servers` | MCP servers for the agent (Claude Code and Codex). |
 

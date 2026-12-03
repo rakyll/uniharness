@@ -218,21 +218,21 @@ func TestAskModeDeniesWhenCanceled(t *testing.T) {
 	}
 }
 
-func TestACPPlanMode(t *testing.T) {
+func TestACPAcceptEditsMode(t *testing.T) {
 	// Non-ask modes still run over ACP: the session mode is set first,
 	// thinking is streamed, and permission requests are denied.
 	t.Setenv("OPENH_FAKE", "acp")
 	a := &Antigravity{Path: os.Args[0]}
 	var evs []Event
-	req := Request{Prompt: "say hi", WorkDir: t.TempDir(), PermissionMode: PermissionPlan}
+	req := Request{Prompt: "say hi", WorkDir: t.TempDir(), PermissionMode: PermissionAcceptEdits}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	res, err := a.Run(ctx, req, func(e Event) { evs = append(evs, e) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Text != "plan|p1:no" {
-		t.Fatalf("result = %q, want plan|p1:no", res.Text)
+	if res.Text != "accept-edits|p1:no" {
+		t.Fatalf("result = %q, want accept-edits|p1:no", res.Text)
 	}
 	var thinking, tool string
 	for _, e := range evs {

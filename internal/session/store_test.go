@@ -119,7 +119,7 @@ func TestCrashDuringInputIsMarkedFailed(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	// What a crash leaves behind: the input still marked running.
-	err = st.save(persisted{ID: "crashed", Agent: "fake", WorkDir: root, PermissionMode: "plan", CreatedAt: now, UpdatedAt: now,
+	err = st.save(persisted{ID: "crashed", Agent: "fake", WorkDir: root, PermissionMode: "ask", CreatedAt: now, UpdatedAt: now,
 		LastResult: &Result{SessionID: "crashed", Status: ResultRunning, Input: "x", StartedAt: now}})
 	if err != nil {
 		t.Fatal(err)
@@ -139,8 +139,8 @@ func TestInvalidPersistedSessionsAreSkipped(t *testing.T) {
 	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "sessions")
 	st, _ := newStore(dir)
 	now := time.Now().UTC()
-	_ = st.save(persisted{ID: "gone-agent", Agent: "nope", WorkDir: root, PermissionMode: "plan", CreatedAt: now})
-	_ = st.save(persisted{ID: "outside", Agent: "fake", WorkDir: "/", PermissionMode: "plan", CreatedAt: now})
+	_ = st.save(persisted{ID: "gone-agent", Agent: "nope", WorkDir: root, PermissionMode: "ask", CreatedAt: now})
+	_ = st.save(persisted{ID: "outside", Agent: "fake", WorkDir: "/", PermissionMode: "ask", CreatedAt: now})
 	_ = os.MkdirAll(filepath.Join(dir, ".hidden"), 0o700)
 	_ = os.MkdirAll(filepath.Join(dir, "no-session-json"), 0o700)
 
@@ -152,5 +152,24 @@ func TestInvalidPersistedSessionsAreSkipped(t *testing.T) {
 	// Skipped sessions are left on disk.
 	if _, err := os.Stat(filepath.Join(dir, "gone-agent", "session.json")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPersistedPlanModeRestoresAsAsk(t *testing.T) {
+	// "plan" was removed; sessions saved with it are restored in ask mode.
+	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "sessions")
+	st, _ := newStore(dir)
+	now := time.Now().UTC()
+	if err := st.save(persisted{ID: "old", Agent: "fake", WorkDir: root, PermissionMode: "plan", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	m := persistentManager(t, root, dir, &fakeHarness{})
+	t.Cleanup(m.Shutdown)
+	s, err := m.Get("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pm := s.Info().PermissionMode; pm != harness.PermissionAsk {
+		t.Fatalf("permission_mode = %q, want ask", pm)
 	}
 }

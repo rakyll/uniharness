@@ -97,7 +97,7 @@ func TestArgs(t *testing.T) {
 		t.Errorf("codex: missing --full-auto in %v", x)
 	}
 
-	for mode, want := range map[PermissionMode]string{PermissionPlan: "plan", PermissionAcceptEdits: "accept-edits", PermissionAsk: "", PermissionBypass: ""} {
+	for mode, want := range map[PermissionMode]string{PermissionAcceptEdits: "accept-edits", PermissionAsk: "", PermissionBypass: ""} {
 		a, m := (&Antigravity{}).args(Request{Prompt: req.Prompt, PermissionMode: mode})
 		if a[0] != "acp" || slices.Contains(a, req.Prompt) || m != want {
 			t.Errorf("agy %s: args %v mode %q, want acp and mode %q", mode, a, m, want)
@@ -109,11 +109,13 @@ func TestArgs(t *testing.T) {
 }
 
 func TestParsePermissionMode(t *testing.T) {
-	if m, err := ParsePermissionMode(""); err != nil || m != PermissionPlan {
+	if m, err := ParsePermissionMode(""); err != nil || m != PermissionAsk {
 		t.Fatal(m, err)
 	}
-	if _, err := ParsePermissionMode("yolo"); err == nil {
-		t.Fatal("expected error")
+	for _, bad := range []string{"yolo", "plan"} {
+		if _, err := ParsePermissionMode(bad); err == nil {
+			t.Fatalf("%q: expected error", bad)
+		}
 	}
 }
 

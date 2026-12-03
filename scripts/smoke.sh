@@ -10,7 +10,7 @@ echo "== agents"
 curl -sf "$BASE/v1/agents"
 
 echo "== input 1 (default mode; creates the $H session)"
-OUT=$(curl -sf -H "$JSON" -d "{\"agent\":\"$H\",\"permission_mode\":\"plan\",\"input\":\"Remember the number 42. Reply with just OK.\"}" "$BASE/v1/sessions")
+OUT=$(curl -sf -H "$JSON" -d "{\"agent\":\"$H\",\"permission_mode\":\"accept_edits\",\"input\":\"Remember the number 42. Reply with just OK.\"}" "$BASE/v1/sessions")
 echo "$OUT"
 SID=$(echo "$OUT" | sed -n 's/^  "session_id": "\(.*\)",$/\1/p')
 echo "session: $SID"

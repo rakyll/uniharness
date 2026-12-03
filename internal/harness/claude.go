@@ -39,8 +39,6 @@ func (c *Claude) args(req Request) []string {
 		args = append(args, "--model", req.Model)
 	}
 	switch req.PermissionMode {
-	case PermissionPlan:
-		args = append(args, "--permission-mode", "plan")
 	case PermissionAcceptEdits:
 		args = append(args, "--permission-mode", "acceptEdits")
 	case PermissionBypass:

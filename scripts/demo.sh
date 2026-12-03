@@ -96,7 +96,7 @@ note "Using agent: $AGENT"
 
 # ---- 3. sessions -------------------------------------------------------------------
 step "4. The first input creates the session (no id given, so openh generates a UUID)"
-OUT=$(api POST /v1/sessions "{\"agent\":\"$AGENT\",\"permission_mode\":\"plan\",\"input\":\"Remember the number 42. Reply with just OK.\"}")
+OUT=$(api POST /v1/sessions "{\"agent\":\"$AGENT\",\"permission_mode\":\"accept_edits\",\"input\":\"Remember the number 42. Reply with just OK.\"}")
 echo "$OUT"
 SID=$(echo "$OUT" | sed '$d' | json session_id)
 
@@ -137,7 +137,7 @@ show "curl -N /v1/sessions/$SID/events?after=0"
 curl -sSN --max-time 3 "$BASE/v1/sessions/$SID/events?after=0" 2>/dev/null | sse || true
 
 step "13. Choose your own session id: the first input to an unknown id creates it"
-api POST /v1/sessions/demo-build-42 "{\"agent\":\"$AGENT\",\"permission_mode\":\"plan\",\"input\":\"Reply with just the word ready.\"}" |
+api POST /v1/sessions/demo-build-42 "{\"agent\":\"$AGENT\",\"permission_mode\":\"accept_edits\",\"input\":\"Reply with just the word ready.\"}" |
 	grep -E '"(session_id|status|output)"|HTTP'
 note "Repeating matching configuration is fine; changing it is a conflict:"
 api POST /v1/sessions/demo-build-42 '{"permission_mode":"accept_edits","input":"hi"}'

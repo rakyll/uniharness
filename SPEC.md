@@ -133,7 +133,7 @@ a session is created by its first input.
   "agent": "claude",
   "workdir": "/Users/me/src/app",
   "model": "sonnet",
-  "permission_mode": "plan",
+  "permission_mode": "ask",
   "env": {"ANTHROPIC_API_KEY": "sk-ant-…"},
   "mcp_servers": {"docs": {"url": "https://mcp.example.com/mcp"}}
 }
@@ -152,7 +152,7 @@ the input creates the session:
 | `agent` | string | on the first input | `claude`, `codex` or `antigravity`. The agent must be available. |
 | `workdir` | string | no | Absolute path of an existing directory under one of the server's `-root` directories. Symlinks are resolved before checking. Default: the first root. |
 | `model` | string | no | Model name passed to the agent. At most 128 characters of letters, digits and `-_.:/@[]`; must not start with `-`. |
-| `permission_mode` | string | no | See [permission modes](#permission-modes). Default: `plan`. |
+| `permission_mode` | string | no | See [permission modes](#permission-modes). Default: `ask`. |
 | `env` | object | no | Environment variables for the agent process. See [environment variables](#environment-variables). |
 | `mcp_servers` | object | no | MCP servers for the agent. See [MCP servers](#mcp-servers). |
 
@@ -321,22 +321,21 @@ permission requests, publishes `status: closed` and removes the session.
 
 | `permission_mode` | Behavior |
 |---|---|
-| `plan` | Read-only planning mode. Used when `permission_mode` is omitted. |
+| `ask` | Every permission prompt is forwarded to the client. See [permissions](#permissions). Used when `permission_mode` is omitted. Requires `capabilities.approvals`; agents without it (Codex) need an explicit mode. |
 | `accept_edits` | File edits in the workdir are approved automatically. |
-| `ask` | Every permission prompt is forwarded to the client. See [permissions](#permissions). Requires `capabilities.approvals`. |
 | `bypass` | Everything is approved automatically. Rejected unless the server runs with `-allow-bypass`. |
 
 How each agent implements them:
 
 | openh | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| `plan` | `--permission-mode plan` | `--sandbox read-only` | ACP mode `plan` |
-| `accept_edits` | `--permission-mode acceptEdits` | `--full-auto` | ACP mode `accept-edits` |
 | `ask` | `--input-format stream-json --permission-prompt-tool stdio` | not supported | ACP mode `default` |
+| `accept_edits` | `--permission-mode acceptEdits` | `--full-auto` | ACP mode `accept-edits` |
 | `bypass` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `agy acp --dangerously-skip-permissions` |
 
 Antigravity always runs as `agy acp` (Agent Client Protocol), which streams
-its thinking. Outside `ask` mode, permission requests are denied. Claude Code
+its thinking. In `accept_edits` mode, permission requests it still sends are
+denied. Claude Code
 runs with `--thinking-display summarized`. Some providers (e.g. Vertex AI)
 still send no thinking text, so no `thinking` events appear.
 

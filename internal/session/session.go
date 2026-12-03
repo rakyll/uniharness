@@ -493,6 +493,9 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	if pm == harness.PermissionAsk && !h.Capabilities().Approvals {
+		if opts.PermissionMode == "" {
+			return nil, fmt.Errorf("%w: agent %q does not support the default permission_mode \"ask\"; set permission_mode to \"accept_edits\" or \"bypass\"", ErrInvalid, h.Name())
+		}
 		return nil, fmt.Errorf("%w: agent %q does not support permission_mode \"ask\"", ErrInvalid, h.Name())
 	}
 	if pm == harness.PermissionBypass && !m.cfg.AllowBypass {
@@ -1038,6 +1041,10 @@ func (m *Manager) restore() {
 		if err != nil {
 			skip(l.ID, err)
 			continue
+		}
+		if l.PermissionMode == "plan" && h.Capabilities().Approvals {
+			// "plan" was removed; sessions saved with it now ask.
+			l.PermissionMode = harness.PermissionAsk
 		}
 		pm, err := harness.ParsePermissionMode(string(l.PermissionMode))
 		if err != nil || (pm == harness.PermissionBypass && !m.cfg.AllowBypass) {

@@ -18,6 +18,8 @@ const VIEW_MAX_EVENTS = 2000;
 const state = {
   id: null,          // open session id, or null for a new chat
   agentNames: {},    // agent id -> display name
+  agentApprovals: {}, // agent id -> supports permission_mode "ask"
+  permissionChoice: "ask", // permission mode the user picked
   status: null,
   es: null,          // EventSource for the open session
   lastSeq: 0,        // highest event seq rendered
@@ -133,6 +135,7 @@ async function loadAgents() {
     list.replaceChildren();
     for (const a of data.agents || []) {
       state.agentNames[a.name] = a.display_name;
+      state.agentApprovals[a.name] = !!(a.capabilities && a.capabilities.approvals);
       const opt = el("option", "", a.available ? a.display_name : `${a.display_name} (not installed)`);
       opt.value = a.name;
       opt.disabled = !a.available;
@@ -141,10 +144,23 @@ async function loadAgents() {
     }
     const first = [...select.options].find((o) => !o.disabled);
     if (first) select.value = first.value;
+    syncPermissionMode();
     renderSessions();
   } catch (err) {
     list.replaceChildren(el("div", "off", `Agents unavailable: ${err.message}`));
   }
+}
+
+// syncPermissionMode keeps the permission picker valid for the selected
+// agent: "Ask me" (the default) needs an agent that supports approvals, so
+// for others it is disabled and the picker falls back to "Accept edits". The
+// user's own choice comes back when they switch to an agent that supports it.
+function syncPermissionMode() {
+  const picker = $("permission-mode");
+  const approvals = state.agentApprovals[$("agent").value] !== false;
+  const ask = [...picker.options].find((o) => o.value === "ask");
+  ask.disabled = !approvals;
+  picker.value = state.permissionChoice === "ask" && !approvals ? "accept_edits" : state.permissionChoice;
 }
 
 // ---- views ------------------------------------------------------------------
@@ -565,6 +581,10 @@ function resolvePermission(id, status, message) {
 document.addEventListener("DOMContentLoaded", () => {
   $("composer").addEventListener("submit", submit);
   $("new-chat").addEventListener("click", newChat);
+  $("agent").addEventListener("change", syncPermissionMode);
+  $("permission-mode").addEventListener("change", (ev) => {
+    state.permissionChoice = ev.target.value;
+  });
   $("delete").addEventListener("click", deleteSession);
   $("options-toggle").addEventListener("click", () => {
     $("options").hidden = !$("options").hidden;

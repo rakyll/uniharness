@@ -30,8 +30,6 @@ func (a *Antigravity) Capabilities() Capabilities { return Capabilities{MCP: fal
 func (a *Antigravity) args(req Request) (args []string, mode string) {
 	args = []string{"acp"}
 	switch req.PermissionMode {
-	case PermissionPlan:
-		mode = "plan"
 	case PermissionAcceptEdits:
 		mode = "accept-edits"
 	case PermissionBypass:

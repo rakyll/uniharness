@@ -18,29 +18,27 @@ import (
 type PermissionMode string
 
 const (
-	// PermissionPlan is read-only / planning mode. It is used when no mode
-	// is given.
-	PermissionPlan PermissionMode = "plan"
 	// PermissionAcceptEdits auto-approves file edits inside the workdir.
 	PermissionAcceptEdits PermissionMode = "accept_edits"
 	// PermissionBypass auto-approves everything. Dangerous; must be enabled
 	// explicitly on the server.
 	PermissionBypass PermissionMode = "bypass"
 	// PermissionAsk forwards every permission prompt to the API client, which
-	// approves or denies it. Requires Capabilities.Approvals.
+	// approves or denies it. Requires Capabilities.Approvals. It is used when
+	// no mode is given.
 	PermissionAsk PermissionMode = "ask"
 )
 
 // ParsePermissionMode validates a user-supplied permission mode. An empty
-// mode means PermissionPlan: sessions are read-only unless asked otherwise.
+// mode means PermissionAsk: nothing runs without the client's approval.
 func ParsePermissionMode(s string) (PermissionMode, error) {
 	switch PermissionMode(s) {
 	case "":
-		return PermissionPlan, nil
-	case PermissionPlan, PermissionAcceptEdits, PermissionBypass, PermissionAsk:
+		return PermissionAsk, nil
+	case PermissionAcceptEdits, PermissionBypass, PermissionAsk:
 		return PermissionMode(s), nil
 	}
-	return "", fmt.Errorf("invalid permission_mode %q (want plan, accept_edits, ask or bypass)", s)
+	return "", fmt.Errorf("invalid permission_mode %q (want ask, accept_edits or bypass)", s)
 }
 
 // EventType enumerates normalized event kinds emitted while a harness handles an input.
