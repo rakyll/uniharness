@@ -1,8 +1,6 @@
 .PHONY: install test vet serve run
 
-# Settings for `make serve`, e.g. `make serve ROOT=~/src FLAGS=-allow-bypass`.
-ADDR  ?= 127.0.0.1:7777
-ROOT  ?= $(CURDIR)
+# Flags for `make serve`, e.g. `make serve FLAGS="-root ~/src -allow-bypass"`.
 FLAGS ?=
 
 install:
@@ -14,8 +12,8 @@ test:
 vet:
 	gofmt -l . && go vet ./...
 
-# Build and start the server; the web UI is at http://$(ADDR)/ui/.
+# Build and start the server; the web UI is at http://127.0.0.1:7777/ui/ by default.
 serve:
-	go run ./cmd/openh -addr $(ADDR) -root $(ROOT) $(FLAGS)
+	go run ./cmd/openh $(FLAGS)
 
 run: serve

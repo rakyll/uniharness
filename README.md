@@ -17,9 +17,6 @@ The agent CLIs (`claude`, `codex`, `agy`) must be installed and logged in.
 openh -root ~/src
 ```
 
-Or, from a checkout: `make serve` (set `ROOT`, `ADDR` or `FLAGS` to change the
-defaults, e.g. `make serve ROOT=~/src`).
-
 openh listens on `127.0.0.1:7777`. Agents can only work in directories under
 `-root`.
 
@@ -28,25 +25,15 @@ agents, watch their activity and approve permission requests.
 
 ## Use
 
-Send an input. The first input creates a session:
-
 ```sh
+# Send an input. The first input creates a session:
 curl --json '{"agent":"claude","input":"Summarize this repo"}' localhost:7777/v1/sessions
-```
+# {"session_id":"5f0c9d4e-…","status":"completed","input":"Summarize this repo","output":"…"}
 
-```json
-{"session_id":"5f0c9d4e-…","status":"completed","input":"Summarize this repo","output":"…"}
-```
-
-Continue the conversation with the session id:
-
-```sh
+# Continue the conversation with the session id:
 curl --json '{"input":"Now add tests"}' localhost:7777/v1/sessions/5f0c9d4e-…
-```
 
-You can also choose the session id yourself:
-
-```sh
+# You can also choose the session id yourself:
 curl --json '{"agent":"codex","input":"Fix the build"}' localhost:7777/v1/sessions/my-session
 ```
 
@@ -63,48 +50,7 @@ curl --json '{"agent":"codex","input":"Fix the build"}' localhost:7777/v1/sessio
 | `DELETE` | `/v1/sessions/{id}` | Close the session |
 | `GET` | `/v1/agents` | List agents and what they support |
 
-### Input
-
-| Field | |
-|---|---|
-| `input` | The prompt. Required. |
-| `mode` | `default` waits for the result, `background` returns right away, `stream` streams events. |
-
-The first input of a session also sets its configuration. Later inputs can
-leave these out:
-
-| Field | |
-|---|---|
-| `agent` | `claude`, `codex` or `antigravity`. Required on the first input. |
-| `workdir` | Directory to work in, under `-root`. |
-| `model` | Model name, passed to the agent. |
-| `permission_mode` | `ask` (default), `accept_edits` or `bypass`. |
-| `env` | Environment variables for the agent, e.g. API keys. |
-| `mcp_servers` | MCP servers for the agent (Claude Code and Codex). |
-
-A session handles one input at a time and always uses the agent it started
-with. Sessions are stored in `~/.openh/sessions` and survive restarts.
-
-### Events
-
-`GET /v1/sessions/{id}/events` streams what happens in a session:
-`status`, `text`, `thinking`, `tool_use`, `tool_result`, `result`, `error`,
-`permission_request` and `permission_response`. Every event includes the
-agent's original output in `raw`.
-
-### Permissions
-
-With `"permission_mode": "ask"`, openh asks you before the agent uses a tool.
-Pending requests show up in the session's `pending_permissions` and as
-`permission_request` events. Answer them with:
-
-```sh
-curl --json '{"id":"…","decision":"allow"}' localhost:7777/v1/sessions/{id}/permission
-```
-
-Supported by Claude Code and Antigravity.
-
-See [SPEC.md](SPEC.md) for the full API specification.
+See [SPEC.md](SPEC.md) for request fields, events, permissions and errors.
 
 ## Flags
 
