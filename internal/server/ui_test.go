@@ -1,0 +1,68 @@
+package server
+
+import (
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func TestUI(t *testing.T) {
+	ts := newTestServer(t)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	resp, err := client.Get(ts.URL + "/ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/ui/" {
+		t.Fatalf("/ui = %d %q, want redirect to /ui/", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	for path, ctype := range map[string]string{
+		"/ui/":          "text/html",
+		"/ui/app.js":    "javascript",
+		"/ui/style.css": "text/css",
+	} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), ctype) || len(body) == 0 {
+			t.Fatalf("%s = %d %q (%d bytes)", path, resp.StatusCode, resp.Header.Get("Content-Type"), len(body))
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-inline") || !strings.Contains(csp, "frame-ancestors 'none'") {
+			t.Fatalf("%s CSP = %q", path, csp)
+		}
+		if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("%s missing nosniff", path)
+		}
+	}
+
+	if resp, _ := http.Get(ts.URL + "/ui/missing.js"); resp.StatusCode != 404 {
+		t.Fatalf("missing file = %d", resp.StatusCode)
+	}
+	// The API keeps its own, stricter CSP.
+	if resp, _ := http.Get(ts.URL + "/v1/agents"); !strings.HasPrefix(resp.Header.Get("Content-Security-Policy"), "default-src 'none'; frame-ancestors") {
+		t.Fatalf("API CSP = %q", resp.Header.Get("Content-Security-Policy"))
+	}
+}
+
+// The UI must never insert HTML from data, and must not need inline code.
+func TestUISourceIsSafe(t *testing.T) {
+	js, _ := uiFiles.ReadFile("ui/app.js")
+	html, _ := uiFiles.ReadFile("ui/index.html")
+	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "alert(", "confirm(", "prompt("} {
+		if strings.Contains(string(js), bad) {
+			t.Errorf("app.js uses %s", bad)
+		}
+	}
+	if regexp.MustCompile(`<script>|<style>|\son[a-z]+=|style="`).Match(html) {
+		t.Error("index.html contains inline script, style or event handler")
+	}
+}

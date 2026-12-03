@@ -1,0 +1,470 @@
+"use strict";
+
+// openh web UI. Talks to the openh API on the same origin. All content is
+// rendered with textContent; nothing is ever inserted as HTML.
+
+const $ = (id) => document.getElementById(id);
+
+const EVENT_TYPES = [
+  "status", "text", "thinking", "tool_use", "tool_result",
+  "result", "error", "permission_request", "permission_response",
+];
+const STORAGE_KEY = "openh.sessions.v2";
+
+const state = {
+  id: null,          // open session id, or null for a new chat
+  agentNames: {},    // agent id -> display name
+  status: null,
+  es: null,          // EventSource for the open session
+  lastSeq: 0,        // highest event seq rendered
+  agentMsg: null,    // agent message being streamed
+  thinking: null,    // thinking block being streamed
+  permissions: new Map(), // permission id -> card
+};
+
+// ---- helpers -------------------------------------------------------------
+
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (method === "POST") {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body || {});
+  }
+  const res = await fetch(path, opts);
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { /* not JSON */ }
+  if (!res.ok) {
+    const err = new Error((data && data.error && data.error.message) || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function showError(err) {
+  const node = $("error");
+  node.textContent = err ? err.message || String(err) : "";
+  node.hidden = !err;
+}
+
+function sessionPath(id) {
+  return `/v1/sessions/${encodeURIComponent(id)}`;
+}
+
+function autoGrow() {
+  const t = $("input");
+  t.style.height = "auto";
+  t.style.height = `${Math.min(t.scrollHeight, 200)}px`;
+}
+
+// ---- sidebar: sessions this browser knows about --------------------------
+// Stored in localStorage: [{id, agent, title}]. No secrets are stored.
+
+function knownSessions() {
+  try {
+    const v = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    return Array.isArray(v) ? v.filter((x) => x && typeof x.id === "string") : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveSessions(list) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(list.slice(0, 50)));
+  renderSessions();
+}
+
+function rememberSession(entry) {
+  const list = knownSessions();
+  const old = list.find((x) => x.id === entry.id) || {};
+  saveSessions([{ ...old, ...entry }, ...list.filter((x) => x.id !== entry.id)]);
+}
+
+function forgetSession(id) {
+  saveSessions(knownSessions().filter((x) => x.id !== id));
+}
+
+function renderSessions() {
+  const list = $("sessions");
+  list.replaceChildren();
+  const sessions = knownSessions();
+  if (sessions.length === 0) {
+    list.appendChild(el("li", "none", "No sessions yet"));
+    return;
+  }
+  for (const s of sessions) {
+    const li = el("li");
+    const b = el("button", s.id === state.id ? "active" : "", s.title || s.id);
+    b.type = "button";
+    b.title = `${state.agentNames[s.agent] || s.agent || ""} · ${s.id}`;
+    b.addEventListener("click", () => openSession(s.id));
+    li.appendChild(b);
+    list.appendChild(li);
+  }
+}
+
+// ---- agents ---------------------------------------------------------------
+
+async function loadAgents() {
+  const select = $("agent");
+  const list = $("agents");
+  try {
+    const data = await api("GET", "/v1/agents");
+    select.replaceChildren();
+    list.replaceChildren();
+    for (const a of data.agents || []) {
+      state.agentNames[a.name] = a.display_name;
+      const opt = el("option", "", a.available ? a.display_name : `${a.display_name} (not installed)`);
+      opt.value = a.name;
+      opt.disabled = !a.available;
+      select.appendChild(opt);
+      list.appendChild(el("div", a.available ? "on" : "off", a.display_name));
+    }
+    const first = [...select.options].find((o) => !o.disabled);
+    if (first) select.value = first.value;
+    renderSessions();
+  } catch (err) {
+    list.replaceChildren(el("div", "off", `Agents unavailable: ${err.message}`));
+  }
+}
+
+// ---- views ------------------------------------------------------------------
+
+function newChat() {
+  closeStream();
+  state.id = null;
+  state.status = null;
+  $("main").classList.add("fresh");
+  $("topbar").hidden = true;
+  $("welcome").hidden = false;
+  $("new-controls").hidden = false;
+  $("transcript").replaceChildren();
+  showError(null);
+  setSendButton();
+  renderSessions();
+  $("input").disabled = false;
+  $("input").focus();
+}
+
+async function openSession(id) {
+  let info;
+  try {
+    info = await api("GET", sessionPath(id));
+  } catch (err) {
+    if (err.status === 404) forgetSession(id);
+    showError(new Error(`${id}: ${err.message}`));
+    return;
+  }
+  closeStream();
+  state.id = id;
+  state.lastSeq = 0;
+  state.agentMsg = null;
+  state.thinking = null;
+  state.permissions.clear();
+  rememberSession({ id, agent: info.agent });
+
+  $("main").classList.remove("fresh");
+  $("welcome").hidden = true;
+  $("new-controls").hidden = true;
+  $("options").hidden = true;
+  $("topbar").hidden = false;
+  $("s-title").textContent = state.agentNames[info.agent] || info.agent;
+  $("s-title").title = `${id}\n${info.workdir}\npermissions: ${info.permission_mode}${info.model ? "\nmodel: " + info.model : ""}`;
+  $("transcript").replaceChildren();
+  showError(null);
+  setStatus(info.status);
+  $("input").focus();
+
+  const es = new EventSource(`${sessionPath(id)}/events?after=0`);
+  for (const type of EVENT_TYPES) {
+    es.addEventListener(type, (e) => {
+      if (state.es !== es) return;
+      let event;
+      try { event = JSON.parse(e.data); } catch (_) { return; }
+      // EventSource reconnects replay from the start; skip what we have.
+      if (typeof event.seq === "number") {
+        if (event.seq <= state.lastSeq) return;
+        state.lastSeq = event.seq;
+      }
+      render(event);
+    });
+  }
+  state.es = es;
+}
+
+function closeStream() {
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+}
+
+function setStatus(status) {
+  state.status = status;
+  const label = { running: "Working…", idle: "", closed: "Closed" }[status];
+  $("s-status").textContent = label === undefined ? status : label;
+  $("input").disabled = status === "closed";
+  setSendButton();
+}
+
+function setSendButton() {
+  const b = $("send");
+  const running = state.status === "running";
+  b.textContent = running ? "■" : "↑";
+  b.classList.toggle("stop", running);
+  b.setAttribute("aria-label", running ? "Stop" : "Send");
+  b.disabled = state.status === "closed";
+}
+
+// ---- actions ----------------------------------------------------------------
+
+async function submit(ev) {
+  ev.preventDefault();
+  if (state.status === "running") {
+    cancelInput();
+    return;
+  }
+  const input = $("input");
+  const text = input.value;
+  if (!text.trim()) return;
+  showError(null);
+  $("send").disabled = true;
+  try {
+    if (state.id) {
+      await api("POST", sessionPath(state.id), { input: text, mode: "background" });
+      input.value = "";
+    } else {
+      const body = {
+        agent: $("agent").value,
+        input: text,
+        mode: "background",
+        permission_mode: $("permission-mode").value,
+      };
+      if ($("workdir").value.trim()) body.workdir = $("workdir").value.trim();
+      if ($("model").value.trim()) body.model = $("model").value.trim();
+      const id = $("session-id").value.trim();
+      const res = await api("POST", id ? sessionPath(id) : "/v1/sessions", body);
+      input.value = "";
+      $("session-id").value = "";
+      rememberSession({ id: res.session_id, agent: body.agent, title: text.trim().slice(0, 60) });
+      await openSession(res.session_id);
+      input.value = "";
+    }
+  } catch (err) {
+    showError(err);
+  } finally {
+    autoGrow();
+    setSendButton();
+  }
+}
+
+async function cancelInput() {
+  try {
+    await api("POST", `${sessionPath(state.id)}/cancel`, {});
+  } catch (err) {
+    showError(err);
+  }
+}
+
+// Delete asks for a second click instead of a native confirm dialog.
+let deleteArmed = null;
+async function deleteSession() {
+  const button = $("delete");
+  if (!deleteArmed) {
+    $("delete-label").hidden = false; // second click deletes
+    button.title = "Click again to delete";
+    button.classList.add("armed");
+    deleteArmed = setTimeout(disarmDelete, 5000);
+    return;
+  }
+  disarmDelete();
+  const id = state.id;
+  try {
+    await api("DELETE", sessionPath(id));
+  } catch (err) {
+    if (err.status !== 404) {
+      showError(err);
+      return;
+    }
+  }
+  forgetSession(id);
+  newChat();
+}
+
+function disarmDelete() {
+  clearTimeout(deleteArmed);
+  deleteArmed = null;
+  $("delete-label").hidden = true;
+  $("delete").title = "Delete session";
+  $("delete").classList.remove("armed");
+}
+
+// ---- transcript rendering -------------------------------------------------
+
+function append(node) {
+  const s = $("scroll");
+  const nearBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 120;
+  $("transcript").appendChild(node);
+  if (nearBottom) s.scrollTop = s.scrollHeight;
+  return node;
+}
+
+function agentMessage() {
+  if (!state.agentMsg) state.agentMsg = append(el("div", "msg agent"));
+  return state.agentMsg;
+}
+
+function render(e) {
+  switch (e.type) {
+    case "status":
+      renderStatus(e);
+      break;
+    case "text":
+      state.thinking = null;
+      agentMessage().textContent += e.text || "";
+      break;
+    case "thinking":
+      if (!state.thinking) {
+        const d = el("details", "thinking");
+        d.appendChild(el("summary", "", "Thinking"));
+        state.thinking = d.appendChild(el("pre"));
+        append(d);
+      }
+      state.thinking.textContent += e.text || "";
+      break;
+    case "tool_use": {
+      state.thinking = null;
+      state.agentMsg = null; // text after a tool call starts a new message
+      const n = el("div", "note", `Using ${e.tool || "a tool"}`);
+      if (e.text) {
+        n.appendChild(document.createTextNode(" · "));
+        n.appendChild(el("code", "", e.text));
+      }
+      append(n);
+      break;
+    }
+    case "result":
+      // The final answer is authoritative; replace streamed text with it.
+      if (e.text) agentMessage().textContent = e.text;
+      break;
+    case "error":
+      append(el("div", "note error", e.text || "Error"));
+      break;
+    case "permission_request":
+      renderPermission(e);
+      break;
+    case "permission_response":
+      resolvePermission(e.id, e.status, e.text);
+      break;
+  }
+}
+
+function renderStatus(e) {
+  switch (e.status) {
+    case "running":
+      state.agentMsg = null;
+      state.thinking = null;
+      append(el("div", "msg user", e.text || ""));
+      setStatus("running");
+      break;
+    case "completed":
+      if (e.text && (!state.agentMsg || !state.agentMsg.textContent)) agentMessage().textContent = e.text;
+      break;
+    case "failed":
+    case "canceled":
+      append(el("div", "note error", e.error ? `${e.status}: ${e.error}` : e.status));
+      break;
+    case "idle":
+      setStatus("idle");
+      break;
+    case "closed":
+      setStatus("closed");
+      append(el("div", "note", "Session closed"));
+      closeStream();
+      break;
+  }
+}
+
+function renderPermission(e) {
+  const card = el("div", "permission");
+  card.appendChild(el("div", "title", `Allow ${e.tool || "tool"}?`));
+  if (e.text) card.appendChild(el("div", "", e.text));
+  if (e.input) card.appendChild(el("pre", "", JSON.stringify(e.input, null, 2)));
+  const actions = el("div", "actions");
+  const allow = el("button", "primary", "Allow");
+  const deny = el("button", "", "Deny");
+  allow.type = deny.type = "button";
+  allow.addEventListener("click", () => answerPermission(e.id, "allow", card));
+  deny.addEventListener("click", () => answerPermission(e.id, "deny", card));
+  actions.append(allow, deny);
+  card.appendChild(actions);
+  state.permissions.set(e.id, card);
+  append(card);
+}
+
+async function answerPermission(id, decision, card) {
+  for (const b of card.querySelectorAll("button")) b.disabled = true;
+  try {
+    await api("POST", `${sessionPath(state.id)}/permission`, { id, decision });
+  } catch (err) {
+    for (const b of card.querySelectorAll("button")) b.disabled = false;
+    showError(err);
+  }
+}
+
+function resolvePermission(id, status, message) {
+  const card = state.permissions.get(id);
+  if (!card) return;
+  const actions = card.querySelector(".actions");
+  if (actions) actions.remove();
+  const label = status === "allowed" ? "Allowed" : "Denied";
+  card.appendChild(el("div", `decision ${status}`, message ? `${label} · ${message}` : label));
+}
+
+// ---- wiring ----------------------------------------------------------------
+
+document.addEventListener("DOMContentLoaded", () => {
+  $("composer").addEventListener("submit", submit);
+  $("new-chat").addEventListener("click", newChat);
+  $("delete").addEventListener("click", deleteSession);
+  $("options-toggle").addEventListener("click", () => {
+    $("options").hidden = !$("options").hidden;
+  });
+  $("open-session").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const id = $("open-id").value.trim();
+    if (id) {
+      $("open-id").value = "";
+      openSession(id);
+    }
+  });
+  const input = $("input");
+  input.addEventListener("input", autoGrow);
+  // Enter sends, Shift+Enter adds a new line. The line break is blocked both
+  // on keydown and at insertion time (beforeinput), since some input paths
+  // still insert it after a cancelled keydown.
+  let sendingAt = 0;
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      sendingAt = performance.now();
+      $("composer").requestSubmit();
+    }
+  });
+  input.addEventListener("beforeinput", (ev) => {
+    const lineBreak = ev.inputType === "insertLineBreak" || ev.inputType === "insertParagraph" ||
+      (ev.inputType === "insertText" && ev.data === "\n");
+    if (lineBreak && performance.now() - sendingAt < 1000) ev.preventDefault();
+  });
+  renderSessions();
+  loadAgents();
+  newChat();
+});

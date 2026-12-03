@@ -2,7 +2,7 @@
 
 Version: v1 (server `0.1.0-dev`)
 
-openh exposes coding agents (Claude Code, OpenAI Codex, Antigravity CLI)
+openh exposes coding agents (Claude Code, OpenAI Codex, Antigravity)
 through a session-based HTTP API. A **session** is a conversation with one
 agent in one working directory. Clients send **inputs** to a session; the
 agent processes one input at a time and its activity is published as
@@ -56,6 +56,7 @@ Errors use a single shape:
 | Method | Path | Description |
 |---|---|---|
 | `GET` | [`/healthz`](#get-healthz) | Liveness check |
+| `GET` | `/ui/` | Web UI (`/ui` redirects here). Not part of the API. |
 | `GET` | [`/v1/agents`](#get-v1agents) | List agents and their capabilities |
 | `POST` | [`/v1/sessions`](#post-v1sessions-and-post-v1sessionsid) | Send the first input of a new session (generated id) |
 | `POST` | [`/v1/sessions/{id}`](#post-v1sessions-and-post-v1sessionsid) | Send an input to session `{id}`, creating it if needed |

@@ -1,5 +1,5 @@
 // Package harness defines the common interface that every wrapped coding
-// agent harness (Claude Code, Codex, Antigravity CLI, ...) implements, plus a
+// agent harness (Claude Code, Codex, Antigravity, ...) implements, plus a
 // shared subprocess runner that drives a harness CLI in headless mode and
 // normalizes its streaming JSON output into openh events.
 package harness

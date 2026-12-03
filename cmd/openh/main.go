@@ -1,5 +1,5 @@
 // Command openh runs the Open Harness server: a session-based HTTP API in
-// front of popular coding agents (Claude Code, Codex, Antigravity CLI).
+// front of popular coding agents (Claude Code, Codex, Antigravity).
 package main
 
 import (

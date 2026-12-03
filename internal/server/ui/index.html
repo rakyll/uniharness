@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>openh</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <nav class="sidebar">
+      <div class="brand">openh</div>
+      <button id="new-chat" type="button" class="new-chat">New chat</button>
+      <div class="side-label">Sessions</div>
+      <ul id="sessions" class="sessions"></ul>
+      <form id="open-session" class="open-session">
+        <input id="open-id" placeholder="Open session by id" autocomplete="off">
+      </form>
+      <div id="agents" class="agents"></div>
+    </nav>
+
+    <main id="main" class="main fresh">
+      <div id="topbar" class="topbar" hidden>
+        <span id="s-title" class="title"></span>
+        <span id="s-status" class="status"></span>
+        <button id="delete" type="button" class="ghost icon" aria-label="Delete session" title="Delete session">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 6h18"/>
+            <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            <path d="M10 11v6M14 11v6"/>
+          </svg>
+          <span id="delete-label" class="label" hidden>Delete?</span>
+        </button>
+      </div>
+
+      <div id="scroll" class="scroll">
+        <div id="welcome" class="welcome">
+          <h1>What should we work on?</h1>
+        </div>
+        <div id="transcript" class="thread"></div>
+      </div>
+
+      <form id="composer" class="composer">
+        <div class="box">
+          <textarea id="input" rows="1" placeholder="Message an agent"></textarea>
+          <div id="options" class="options" hidden>
+            <input id="session-id" placeholder="Session id (optional)" autocomplete="off">
+            <input id="workdir" placeholder="Workdir (optional)" autocomplete="off">
+            <input id="model" placeholder="Model (optional)" autocomplete="off">
+          </div>
+          <div class="row">
+            <div id="new-controls" class="controls">
+              <select id="agent" aria-label="Agent"></select>
+              <select id="permission-mode" aria-label="Permissions">
+                <option value="default">Default permissions</option>
+                <option value="plan">Plan only</option>
+                <option value="accept_edits">Accept edits</option>
+                <option value="ask">Ask me</option>
+                <option value="bypass">Bypass</option>
+              </select>
+              <button id="options-toggle" type="button" class="ghost small">Options</button>
+            </div>
+            <button id="send" type="submit" class="send" aria-label="Send">↑</button>
+          </div>
+        </div>
+        <p id="error" class="error" hidden></p>
+        <p class="hint">Agents run on this machine and can change files in their workdir.</p>
+      </form>
+    </main>
+  </div>
+</body>
+</html>

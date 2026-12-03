@@ -57,6 +57,8 @@ func New(mgr *session.Manager, cfg Config) (*Server, error) {
 	root := http.NewServeMux()
 	root.HandleFunc("GET /healthz", s.health)
 	root.Handle("/v1/", api)
+	root.Handle("GET /ui/", uiHandler())
+	root.Handle("GET /ui", http.RedirectHandler("/ui/", http.StatusFound))
 	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 	})

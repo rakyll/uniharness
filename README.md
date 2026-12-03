@@ -1,7 +1,7 @@
 # openh
 
 openh is a server that runs coding agents behind one HTTP API. It supports
-Claude Code, OpenAI Codex and the Antigravity CLI.
+Claude Code, OpenAI Codex and Antigravity.
 
 ## Install
 
@@ -17,8 +17,14 @@ The agent CLIs (`claude`, `codex`, `agy`) must be installed and logged in.
 openh -root ~/src
 ```
 
+Or, from a checkout: `make serve` (set `ROOT`, `ADDR` or `FLAGS` to change the
+defaults, e.g. `make serve ROOT=~/src`).
+
 openh listens on `127.0.0.1:7777`. Agents can only work in directories under
 `-root`.
+
+Open http://127.0.0.1:7777/ui/ for a web UI: start sessions, chat with
+agents, watch their activity and approve permission requests.
 
 ## Use
 

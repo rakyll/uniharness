@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Antigravity wraps Google's Antigravity CLI (`agy`) in print mode:
+// Antigravity wraps Google's Antigravity (the `agy` CLI) in print mode:
 //
 //	agy --print=PROMPT --output-format stream-json [--conversation ID] [--model M] [--mode MODE]
 type Antigravity struct {
@@ -15,7 +15,7 @@ type Antigravity struct {
 }
 
 func (a *Antigravity) Name() string            { return "antigravity" }
-func (a *Antigravity) DisplayName() string     { return "Antigravity CLI" }
+func (a *Antigravity) DisplayName() string     { return "Antigravity" }
 func (a *Antigravity) Binary() (string, error) { return lookBinary(a.Path, "agy") }
 
 // Capabilities: agy only reads MCP servers from its global config
