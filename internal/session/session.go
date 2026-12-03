@@ -146,9 +146,9 @@ type StreamEvent struct {
 	// reason); then "idle"; and "closed" when the session goes away.
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
-	// RequestID and Input are set on permission_request and
-	// permission_response events.
-	RequestID string          `json:"request_id,omitempty"`
+	// ID (the permission request id) and Input are set on
+	// permission_request and permission_response events.
+	RequestID string          `json:"id,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
 	harness.Event
 }
@@ -171,6 +171,7 @@ type Session struct {
 	last           *Result
 	cancel         context.CancelFunc
 	permissions    map[string]*pendingPermission
+	closedSeq      int64 // seq of the closed event, once published
 
 	events  []StreamEvent
 	maxEv   int
@@ -294,7 +295,15 @@ func (s *Session) publishStatusLocked(status, errMsg string, ev harness.Event) i
 }
 
 // appendLocked adds an event to the log and fans it out. s.mu must be held.
+// Nothing is published after the session's closed event, so it is always
+// the last event.
 func (s *Session) appendLocked(se StreamEvent) {
+	if s.closedSeq != 0 {
+		return
+	}
+	if se.Type == EventStatus && se.Status == string(StatusClosed) {
+		s.closedSeq = se.Seq
+	}
 	s.events = append(s.events, se)
 	if over := len(s.events) - s.maxEv; over > 0 {
 		s.events = append(s.events[:0:0], s.events[over:]...)

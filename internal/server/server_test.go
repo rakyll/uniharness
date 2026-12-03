@@ -343,17 +343,17 @@ func TestPermissionAPI(t *testing.T) {
 	id := pending["id"].(string)
 
 	for _, bad := range []string{
-		`{"request_id":"` + id + `","decision":"maybe"}`,
+		`{"id":"` + id + `","decision":"maybe"}`,
 		`{"decision":"allow"}`,
 	} {
 		if r, _ := do(t, ts, "POST", "/v1/sessions/deploy/permission", bad); r.StatusCode != 400 {
 			t.Errorf("%s = %d, want 400", bad, r.StatusCode)
 		}
 	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"request_id":"nope","decision":"allow"}`); r.StatusCode != 404 {
+	if r, _ := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"id":"nope","decision":"allow"}`); r.StatusCode != 404 {
 		t.Fatalf("unknown request = %d", r.StatusCode)
 	}
-	if r, m := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"request_id":"`+id+`","decision":"allow"}`); r.StatusCode != 200 || m["decision"] != "allow" {
+	if r, m := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"id":"`+id+`","decision":"allow"}`); r.StatusCode != 200 || m["decision"] != "allow" {
 		t.Fatalf("answer = %d %v", r.StatusCode, m)
 	}
 	for i := 0; i < 500; i++ {

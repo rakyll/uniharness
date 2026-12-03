@@ -178,7 +178,7 @@ d = json.load(sys.stdin); print((d.get("pending_permissions") or [{}])[0].get("i
 	if [ "$REQ" != "-" ] && [ -n "$REQ" ]; then
 		note "The agent is paused, waiting for an answer:"
 		api GET /v1/sessions/demo-approvals | grep -A8 '"pending_permissions"'
-		api POST /v1/sessions/demo-approvals/permission "{\"request_id\":\"$REQ\",\"decision\":\"allow\"}"
+		api POST /v1/sessions/demo-approvals/permission "{\"id\":\"$REQ\",\"decision\":\"allow\"}"
 		for _ in $(seq 600); do
 			[ "$(curl -sS "$BASE/v1/sessions/demo-approvals" | json status)" = idle ] && break
 			sleep 0.5

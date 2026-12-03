@@ -93,10 +93,12 @@ Pending requests show up in the session's `pending_permissions` and as
 `permission_request` events. Answer them with:
 
 ```sh
-curl --json '{"request_id":"…","decision":"allow"}' localhost:7777/v1/sessions/{id}/permission
+curl --json '{"id":"…","decision":"allow"}' localhost:7777/v1/sessions/{id}/permission
 ```
 
 Supported by Claude Code and Antigravity.
+
+See [SPEC.md](SPEC.md) for the full API specification.
 
 ## Flags
 

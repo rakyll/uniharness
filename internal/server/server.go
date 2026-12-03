@@ -178,9 +178,9 @@ func (s *Server) cancelInput(w http.ResponseWriter, r *http.Request) {
 }
 
 type permissionRequest struct {
-	RequestID string `json:"request_id"`
-	Decision  string `json:"decision"` // "allow" or "deny"
-	Message   string `json:"message"`  // optional; shown to the agent on deny
+	ID       string `json:"id"`
+	Decision string `json:"decision"` // "allow" or "deny"
+	Message  string `json:"message"`  // optional; shown to the agent on deny
 }
 
 // answerPermission approves or denies a pending permission request of a
@@ -194,15 +194,15 @@ func (s *Server) answerPermission(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", `decision must be "allow" or "deny"`)
 		return
 	}
-	if req.RequestID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "request_id is required")
+	if req.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
 		return
 	}
-	if err := s.mgr.Respond(r.PathValue("id"), req.RequestID, req.Decision == "allow", req.Message); err != nil {
+	if err := s.mgr.Respond(r.PathValue("id"), req.ID, req.Decision == "allow", req.Message); err != nil {
 		s.writeSessionError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"request_id": req.RequestID, "decision": req.Decision})
+	writeJSON(w, http.StatusOK, map[string]string{"id": req.ID, "decision": req.Decision})
 }
 
 // ---- SSE ----------------------------------------------------------------------

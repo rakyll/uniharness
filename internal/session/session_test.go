@@ -402,7 +402,7 @@ func TestPermissionApprovals(t *testing.T) {
 		for _, ev := range replay {
 			if ev.Type == EventPermissionRequest || ev.Type == EventPermissionResponse {
 				if ev.RequestID != pi.RequestID {
-					t.Fatalf("event request_id = %q", ev.RequestID)
+					t.Fatalf("event id = %q", ev.RequestID)
 				}
 				seq = append(seq, string(ev.Type)+":"+ev.Status)
 			}
@@ -464,5 +464,32 @@ func TestSessionEnv(t *testing.T) {
 	}
 	if _, err := m.Input("", CreateOptions{Agent: "fake", Env: map[string]string{"LD_PRELOAD": "/x.so"}}, "x"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("blocked env err = %v", err)
+	}
+}
+
+func TestClosedIsLastEvent(t *testing.T) {
+	m, err := NewManager(Config{AllowedRoots: []string{t.TempDir()}}, harness.NewRegistry(askingHarness{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Shutdown)
+	p, err := m.Input("", CreateOptions{Agent: "asker", PermissionMode: "ask"}, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.Session()
+	waitPending(t, s) // the input is blocked on a permission request
+	if err := m.Delete(s.ID()); err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	replay, _, cancel := s.Subscribe(0)
+	cancel()
+	last := replay[len(replay)-1]
+	if last.Type != EventStatus || last.Status != "closed" {
+		t.Fatalf("last event = %s %s, want status closed", last.Type, last.Status)
+	}
+	if p.Result().Status != ResultCanceled {
+		t.Fatalf("result = %+v", p.Result())
 	}
 }
