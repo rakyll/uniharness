@@ -352,7 +352,6 @@ internal/server/      HTTP handlers, SSE, request checks, rate limiting
 
 * Persist sessions across restarts (only native session IDs need to survive)
 * More agents (Cursor agent, Aider, OpenCode, Amp, ...)
-* Multi-user auth (OIDC) with per-user session ownership
 
 ## License
 
