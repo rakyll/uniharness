@@ -177,6 +177,7 @@ function syncPermissionMode() {
   const ask = [...picker.options].find((o) => o.value === "ask");
   ask.disabled = !approvals;
   picker.value = state.permissionChoice === "ask" && !approvals ? "accept_edits" : state.permissionChoice;
+  picker.parentElement.dataset.mode = picker.value;
 }
 
 function knownSessions() {
@@ -931,7 +932,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("composer").addEventListener("submit", submit);
   $("new-chat").addEventListener("click", newChat);
   $("agent").addEventListener("change", syncPermissionMode);
-  $("permission-mode").addEventListener("change", (ev) => { state.permissionChoice = ev.target.value; });
+  $("permission-mode").addEventListener("change", (ev) => { state.permissionChoice = ev.target.value; syncPermissionMode(); });
   $("delete").addEventListener("click", deleteSession);
   $("options-toggle").addEventListener("click", () => { $("options").hidden = !$("options").hidden; });
   $("copy-curl").addEventListener("click", (ev) => copy(curl(), ev.currentTarget));

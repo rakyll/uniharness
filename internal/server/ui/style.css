@@ -453,14 +453,68 @@ details.tool .json { margin-top: 6px; }
 }
 .options input:focus { border-color: var(--muted); }
 .row { display: flex; align-items: center; gap: 6px; }
-.controls { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.controls select {
-  border: 1px solid var(--border-strong);
+.controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* Agent and permission pickers: soft pills with an icon and a chevron. */
+.picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 28px 0 11px;
   border-radius: 999px;
-  background: transparent;
-  padding: 4px 10px;
-  font-size: 13px;
+  border: 1px solid var(--border);
+  background: var(--bubble);
+  color: var(--soft);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
+.picker:hover { background: var(--hover); border-color: var(--border-strong); color: var(--text); }
+.picker:focus-within { border-color: var(--muted); color: var(--text); }
+.picker::after {
+  content: "";
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-70%) rotate(45deg);
+  opacity: 0.6;
+  pointer-events: none;
+}
+.picker select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: inherit;
+  cursor: pointer;
+  field-sizing: content;
+}
+.picker select option { color: var(--text); background: var(--bg); font-weight: 400; }
+.picker-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent);
+  flex-shrink: 0;
+}
+.picker-icon { flex-shrink: 0; opacity: 0.8; }
+.picker[data-mode="accept_edits"] .picker-icon { color: var(--c-tool_use); opacity: 1; }
+.picker[data-mode="bypass"] {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+.picker[data-mode="bypass"] .picker-icon { opacity: 1; }
 .send {
   width: 36px;
   height: 36px;
