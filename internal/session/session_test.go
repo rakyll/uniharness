@@ -278,7 +278,7 @@ func TestInputCreatesSession(t *testing.T) {
 	}
 	<-p2.Done()
 	// Matching config is fine, a different one is a conflict.
-	if p3, err := m.Input(id, CreateOptions{Agent: "fake", PermissionMode: "default"}, "x"); err != nil {
+	if p3, err := m.Input(id, CreateOptions{Agent: "fake", PermissionMode: "plan"}, "x"); err != nil {
 		t.Fatalf("matching config: %v", err)
 	} else {
 		<-p3.Done()

@@ -18,11 +18,8 @@ import (
 type PermissionMode string
 
 const (
-	// PermissionDefault uses the harness' own non-interactive default. Tools
-	// that need approval will typically be refused because nobody can answer
-	// the prompt in headless mode.
-	PermissionDefault PermissionMode = "default"
-	// PermissionPlan is read-only / planning mode.
+	// PermissionPlan is read-only / planning mode. It is used when no mode
+	// is given.
 	PermissionPlan PermissionMode = "plan"
 	// PermissionAcceptEdits auto-approves file edits inside the workdir.
 	PermissionAcceptEdits PermissionMode = "accept_edits"
@@ -34,15 +31,16 @@ const (
 	PermissionAsk PermissionMode = "ask"
 )
 
-// ParsePermissionMode validates a user-supplied permission mode.
+// ParsePermissionMode validates a user-supplied permission mode. An empty
+// mode means PermissionPlan: sessions are read-only unless asked otherwise.
 func ParsePermissionMode(s string) (PermissionMode, error) {
 	switch PermissionMode(s) {
 	case "":
-		return PermissionDefault, nil
-	case PermissionDefault, PermissionPlan, PermissionAcceptEdits, PermissionBypass, PermissionAsk:
+		return PermissionPlan, nil
+	case PermissionPlan, PermissionAcceptEdits, PermissionBypass, PermissionAsk:
 		return PermissionMode(s), nil
 	}
-	return "", fmt.Errorf("invalid permission_mode %q (want default, plan, accept_edits, ask or bypass)", s)
+	return "", fmt.Errorf("invalid permission_mode %q (want plan, accept_edits, ask or bypass)", s)
 }
 
 // EventType enumerates normalized event kinds emitted while a harness handles an input.

@@ -133,7 +133,7 @@ a session is created by its first input.
   "agent": "claude",
   "workdir": "/Users/me/src/app",
   "model": "sonnet",
-  "permission_mode": "default",
+  "permission_mode": "plan",
   "env": {"ANTHROPIC_API_KEY": "sk-ant-…"},
   "mcp_servers": {"docs": {"url": "https://mcp.example.com/mcp"}}
 }
@@ -152,7 +152,7 @@ the input creates the session:
 | `agent` | string | on the first input | `claude`, `codex` or `antigravity`. The agent must be available. |
 | `workdir` | string | no | Absolute path of an existing directory under one of the server's `-root` directories. Symlinks are resolved before checking. Default: the first root. |
 | `model` | string | no | Model name passed to the agent. At most 128 characters of letters, digits and `-_.:/@[]`; must not start with `-`. |
-| `permission_mode` | string | no | See [permission modes](#permission-modes). Default: `default`. |
+| `permission_mode` | string | no | See [permission modes](#permission-modes). Default: `plan`. |
 | `env` | object | no | Environment variables for the agent process. See [environment variables](#environment-variables). |
 | `mcp_servers` | object | no | MCP servers for the agent. See [MCP servers](#mcp-servers). |
 
@@ -321,8 +321,7 @@ permission requests, publishes `status: closed` and removes the session.
 
 | `permission_mode` | Behavior |
 |---|---|
-| `default` | The agent's own non-interactive default. Tools that need approval are usually refused, since nobody can answer. |
-| `plan` | Read-only planning mode. |
+| `plan` | Read-only planning mode. Used when `permission_mode` is omitted. |
 | `accept_edits` | File edits in the workdir are approved automatically. |
 | `ask` | Every permission prompt is forwarded to the client. See [permissions](#permissions). Requires `capabilities.approvals`. |
 | `bypass` | Everything is approved automatically. Rejected unless the server runs with `-allow-bypass`. |
@@ -331,7 +330,6 @@ How each agent implements them:
 
 | openh | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| `default` | *(none)* | *(none: read-only sandbox)* | *(none)* |
 | `plan` | `--permission-mode plan` | `--sandbox read-only` | `--mode plan` |
 | `accept_edits` | `--permission-mode acceptEdits` | `--full-auto` | `--mode accept-edits` |
 | `ask` | `--input-format stream-json --permission-prompt-tool stdio` | not supported | `agy acp` (Agent Client Protocol) |

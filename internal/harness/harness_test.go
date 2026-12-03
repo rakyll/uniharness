@@ -127,10 +127,16 @@ func TestArgs(t *testing.T) {
 }
 
 func TestParsePermissionMode(t *testing.T) {
-	if m, err := ParsePermissionMode(""); err != nil || m != PermissionDefault {
+	if m, err := ParsePermissionMode(""); err != nil || m != PermissionPlan {
 		t.Fatal(m, err)
 	}
 	if _, err := ParsePermissionMode("yolo"); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestDefaultPermissionModeRemoved(t *testing.T) {
+	if _, err := ParsePermissionMode("default"); err == nil {
+		t.Fatal(`"default" must no longer be a valid permission_mode`)
 	}
 }

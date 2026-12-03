@@ -150,11 +150,11 @@ func TestSessionFlow(t *testing.T) {
 		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
 	}
 	// ...may repeat matching configuration...
-	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"agent":"echo","permission_mode":"default","input":"same"}`); r.StatusCode != 200 {
+	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"agent":"echo","permission_mode":"plan","input":"same"}`); r.StatusCode != 200 {
 		t.Fatalf("matching config = %d %v", r.StatusCode, m)
 	}
 	// ...but must not change it.
-	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"permission_mode":"plan","input":"x"}`); r.StatusCode != 409 {
+	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"permission_mode":"accept_edits","input":"x"}`); r.StatusCode != 409 {
 		t.Fatalf("changed config = %d %v, want 409", r.StatusCode, m)
 	}
 
@@ -389,5 +389,15 @@ func TestSessionEnvAPI(t *testing.T) {
 	}
 	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","env":{"LD_PRELOAD":"/x.so"},"input":"hi"}`); r.StatusCode != 400 {
 		t.Fatalf("blocked env = %d", r.StatusCode)
+	}
+}
+
+func TestDefaultPermissionModeIsPlan(t *testing.T) {
+	ts := newTestServer(t)
+	if r, m := do(t, ts, "POST", "/v1/sessions/planned", `{"agent":"echo","input":"hi"}`); r.StatusCode != 200 {
+		t.Fatalf("first input = %d %v", r.StatusCode, m)
+	}
+	if _, m := do(t, ts, "GET", "/v1/sessions/planned", ""); m["permission_mode"] != "plan" {
+		t.Fatalf("permission_mode = %v, want plan", m["permission_mode"])
 	}
 }
