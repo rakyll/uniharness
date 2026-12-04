@@ -62,6 +62,22 @@ func TestCodexMCPOverrides(t *testing.T) {
 	}
 }
 
+func TestACPMCPServers(t *testing.T) {
+	if got, _ := json.Marshal(acpMCPServers(nil)); string(got) != "[]" {
+		t.Fatalf("no servers = %s, want []", got)
+	}
+	servers, _ := ValidateMCPServers(map[string]MCPServer{
+		"fs":     {Command: "npx", Env: map[string]string{"K": "v"}},
+		"remote": {URL: "https://mcp.example.com/mcp", Headers: map[string]string{"Authorization": "Bearer x"}},
+	}, true)
+	got, _ := json.Marshal(acpMCPServers(servers))
+	want := `[{"args":[],"command":"npx","env":[{"name":"K","value":"v"}],"name":"fs"},` +
+		`{"headers":[{"name":"Authorization","value":"Bearer x"}],"name":"remote","type":"http","url":"https://mcp.example.com/mcp"}]`
+	if string(got) != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 func TestClaudeMCPTempFile(t *testing.T) {
 	servers, _ := ValidateMCPServers(map[string]MCPServer{"remote": {URL: "https://x.example/mcp"}}, false)
 	path, cleanup, err := writeTempJSON(servers)

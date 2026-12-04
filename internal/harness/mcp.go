@@ -120,6 +120,43 @@ func mcpConfigJSON(servers map[string]MCPServer) ([]byte, error) {
 	return json.Marshal(map[string]any{"mcpServers": servers})
 }
 
+// acpMCPServers renders servers as the "mcpServers" list of the ACP session
+// setup calls, sorted by name. ACP wants env and headers as lists of
+// name/value pairs, and always present.
+func acpMCPServers(servers map[string]MCPServer) []any {
+	names := make([]string, 0, len(servers))
+	for n := range servers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	pairs := func(m map[string]string) []any {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make([]any, len(keys))
+		for i, k := range keys {
+			out[i] = map[string]string{"name": k, "value": m[k]}
+		}
+		return out
+	}
+	out := make([]any, 0, len(names))
+	for _, n := range names {
+		s := servers[n]
+		if s.Type == MCPHTTP {
+			out = append(out, map[string]any{"type": "http", "name": n, "url": s.URL, "headers": pairs(s.Headers)})
+			continue
+		}
+		args := s.Args
+		if args == nil {
+			args = []string{}
+		}
+		out = append(out, map[string]any{"name": n, "command": s.Command, "args": args, "env": pairs(s.Env)})
+	}
+	return out
+}
+
 // codexMCPOverrides renders servers as Codex `-c key=value` overrides. Values
 // are TOML; JSON-encoded strings are valid TOML basic strings.
 func codexMCPOverrides(servers map[string]MCPServer) []string {

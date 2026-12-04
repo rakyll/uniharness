@@ -110,7 +110,7 @@ func (p *acpParser) replyError(id json.RawMessage, code int, msg string) {
 }
 
 func (p *acpParser) sessionParams() map[string]any {
-	return map[string]any{"sessionId": p.nativeID, "cwd": p.req.WorkDir, "mcpServers": []any{}}
+	return map[string]any{"sessionId": p.nativeID, "cwd": p.req.WorkDir, "mcpServers": acpMCPServers(p.req.MCPServers)}
 }
 
 // finish ends the current input with r.
@@ -169,7 +169,7 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 		if p.nativeID != "" {
 			p.call("session/resume", p.sessionParams())
 		} else {
-			p.call("session/new", map[string]any{"cwd": p.req.WorkDir, "mcpServers": []any{}})
+			p.call("session/new", map[string]any{"cwd": p.req.WorkDir, "mcpServers": acpMCPServers(p.req.MCPServers)})
 		}
 	case "session/resume":
 		if failed { // older agents: fall back to load, which replays history

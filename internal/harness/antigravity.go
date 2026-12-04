@@ -21,10 +21,9 @@ func (a *Antigravity) Name() string            { return "antigravity" }
 func (a *Antigravity) DisplayName() string     { return "Antigravity" }
 func (a *Antigravity) Binary() (string, error) { return lookBinary(a.Path, "agy") }
 
-// Capabilities: agy only reads MCP servers from its global config
-// (~/.gemini/config/mcp_config.json) and has no per-invocation flag, so
-// per-session MCP servers are not supported.
-func (a *Antigravity) Capabilities() Capabilities { return Capabilities{MCP: false, Approvals: true} }
+// Capabilities: per-session MCP servers are passed in the ACP session
+// setup calls (session/new, session/resume, session/load).
+func (a *Antigravity) Capabilities() Capabilities { return Capabilities{MCP: true, Approvals: true} }
 
 // args returns the `agy` arguments and the ACP session mode for req.
 func (a *Antigravity) args(req Request) (args []string, mode string) {

@@ -109,7 +109,7 @@ Lists the agents openh knows about.
 |---|---|---|
 | `claude` | ✅ | ✅ |
 | `codex` | ✅ | ❌ |
-| `antigravity` | ❌ | ✅ |
+| `antigravity` | ✅ | ✅ |
 
 ---
 
@@ -335,7 +335,9 @@ How each agent implements them:
 
 Antigravity always runs as `agy acp` (Agent Client Protocol), which streams
 its thinking. In `accept_edits` mode, permission requests it still sends are
-denied. Claude Code
+denied; these include calls to MCP tools, so use `ask` or `bypass` with
+[`mcp_servers`](#mcp-servers). Its MCP servers are passed in the ACP session
+setup calls. Claude Code
 runs with `--thinking-display summarized`. Some providers (e.g. Vertex AI)
 still send no thinking text, so no `thinking` events appear.
 
