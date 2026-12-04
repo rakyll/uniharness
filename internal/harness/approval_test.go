@@ -14,8 +14,8 @@ import (
 )
 
 // The test binary doubles as fake harness CLIs: when OPENH_FAKE is set it
-// behaves like `claude` (stream-json control protocol) or an ACP agent
-// instead of running tests.
+// behaves like `claude` (stream-json control protocol), an ACP agent or
+// `codex app-server` instead of running tests.
 func TestMain(m *testing.M) {
 	switch os.Getenv("OPENH_FAKE") {
 	case "claude":
@@ -23,6 +23,9 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case "acp":
 		fakeACP()
+		os.Exit(0)
+	case "codex":
+		fakeCodexApp()
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -141,6 +144,161 @@ func fakeACP() {
 				"content": map[string]any{"type": "text", "text": text}})
 			reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}})
 		}
+	}
+}
+
+// fakeCodexApp asks to approve a command and a file change in every turn.
+func fakeCodexApp() {
+	in := bufio.NewScanner(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	notify := func(method string, params map[string]any) {
+		params["threadId"] = "codex-thread"
+		out.Encode(map[string]any{"method": method, "params": params})
+	}
+	// ask sends an approval request and returns the client's decision.
+	ask := func(id any, method string, params map[string]any) string {
+		out.Encode(map[string]any{"id": id, "method": method, "params": params})
+		in.Scan()
+		var r struct {
+			Result struct {
+				Decision string `json:"decision"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal(in.Bytes(), &r)
+		return r.Result.Decision
+	}
+	turns := 0
+	for in.Scan() {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				ThreadID       string `json:"threadId"`
+				ApprovalPolicy string `json:"approvalPolicy"`
+				Sandbox        string `json:"sandbox"`
+				Input          []struct {
+					Text string `json:"text"`
+				} `json:"input"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(in.Bytes(), &m) != nil {
+			continue
+		}
+		reply := func(result any) { out.Encode(map[string]any{"id": m.ID, "result": result}) }
+		switch m.Method {
+		case "initialize":
+			reply(map[string]any{"userAgent": "fake"})
+		case "thread/start", "thread/resume":
+			if m.Params.ApprovalPolicy != "untrusted" || m.Params.Sandbox != "workspace-write" ||
+				(m.Method == "thread/resume") != (m.Params.ThreadID == "codex-thread") {
+				out.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32600, "message": "bad thread params"}})
+				continue
+			}
+			reply(map[string]any{"thread": map[string]any{"id": "codex-thread"}})
+		case "turn/start":
+			turns++
+			reply(map[string]any{"turn": map[string]any{"id": "t", "status": "inProgress"}})
+			if m.Params.Input[0].Text == "fail" {
+				notify("turn/completed", map[string]any{"turn": map[string]any{"status": "failed", "error": map[string]any{"message": "boom"}}})
+				continue
+			}
+			notify("item/completed", map[string]any{"item": map[string]any{"type": "reasoning", "id": "r", "summary": []string{"pondering"}}})
+			// Another thread's output is not part of this session.
+			out.Encode(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": "other",
+				"item": map[string]any{"type": "agentMessage", "id": "x", "text": "not mine"}}})
+			notify("item/started", map[string]any{"item": map[string]any{"type": "commandExecution", "id": "c", "command": "echo hi"}})
+			cmd := ask(7, "item/commandExecution/requestApproval", map[string]any{"threadId": "codex-thread", "itemId": "c", "command": "echo hi", "cwd": "/w", "reason": nil})
+			notify("item/completed", map[string]any{"item": map[string]any{"type": "commandExecution", "id": "c", "command": "echo hi"}})
+			notify("item/started", map[string]any{"item": map[string]any{"type": "fileChange", "id": "f",
+				"changes": []any{map[string]any{"path": "/w/a.txt", "kind": map[string]any{"type": "add"}, "diff": "+a"}}}})
+			file := ask("f-1", "item/fileChange/requestApproval", map[string]any{"threadId": "codex-thread", "itemId": "f"})
+			notify("item/completed", map[string]any{"item": map[string]any{"type": "fileChange", "id": "f"}})
+			text := cmd + ":" + file
+			if turns > 1 {
+				text = fmt.Sprintf("turn %d %s", turns, text)
+			}
+			notify("item/completed", map[string]any{"item": map[string]any{"type": "agentMessage", "id": "a", "text": text}})
+			notify("thread/tokenUsage/updated", map[string]any{"tokenUsage": map[string]any{
+				"total": map[string]any{"inputTokens": 3 * turns, "outputTokens": 2 * turns, "cachedInputTokens": turns, "totalTokens": 5 * turns}}})
+			notify("turn/completed", map[string]any{"turn": map[string]any{"status": "completed"}})
+		}
+	}
+}
+
+func TestCodexAskMode(t *testing.T) {
+	t.Setenv("OPENH_FAKE", "codex")
+	c := &Codex{Path: os.Args[0]}
+	for _, tc := range []struct {
+		allow    bool
+		nativeID string
+		want     string
+	}{
+		{true, "", "accept:accept"},
+		{false, "codex-thread", "decline:decline"}, // resumes an existing thread
+	} {
+		var asked []PermissionRequest
+		var events []string
+		req := Request{Prompt: "say hi", WorkDir: t.TempDir(), PermissionMode: PermissionAsk, NativeSessionID: tc.nativeID,
+			Approve: func(ctx context.Context, r PermissionRequest) PermissionDecision {
+				asked = append(asked, r)
+				return PermissionDecision{Allow: tc.allow}
+			}}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		res, err := c.Run(ctx, req, func(e Event) { events = append(events, string(e.Type)) })
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(asked) != 2 || asked[0].Tool != "shell" || asked[0].Title != "echo hi" || string(asked[0].Input) != `{"command":"echo hi","cwd":"/w"}` {
+			t.Fatalf("command permission request = %+v", asked)
+		}
+		if asked[1].Tool != "file_change" || asked[1].Title != "/w/a.txt" || !strings.Contains(string(asked[1].Input), `"diff":"+a"`) {
+			t.Fatalf("file change permission request = %+v", asked[1])
+		}
+		if res.Text != tc.want || res.IsError || res.NativeSessionID != "codex-thread" || res.Usage == nil || res.Usage.TotalTokens != 5 {
+			t.Fatalf("result = %+v, want %q", res, tc.want)
+		}
+		if got, want := strings.Join(events, ","), "session,thinking,tool_use,tool_result,tool_use,tool_result,text,result"; got != want {
+			t.Fatalf("events = %s, want %s", got, want)
+		}
+	}
+}
+
+func TestCodexAskModeFailedTurn(t *testing.T) {
+	t.Setenv("OPENH_FAKE", "codex")
+	c := &Codex{Path: os.Args[0]}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var events []string
+	res, err := c.Run(ctx, Request{Prompt: "fail", WorkDir: t.TempDir(), PermissionMode: PermissionAsk},
+		func(e Event) { events = append(events, string(e.Type)+":"+e.Text) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || res.Text != "boom" || strings.Join(events, ",") != "session:,error:boom" {
+		t.Fatalf("result = %+v, events = %v", res, events)
+	}
+}
+
+// One app server handles all inputs; usage is reported per input.
+func TestCodexProcessReuse(t *testing.T) {
+	t.Setenv("OPENH_FAKE", "codex")
+	c := &Codex{Path: os.Args[0]}
+	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAsk,
+		Approve: func(context.Context, PermissionRequest) PermissionDecision { return PermissionDecision{Allow: true} }}
+	p, err := c.Start(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	got := sendAll(t, p, req, "one", "two")
+	if want := "accept:accept|turn 2 accept:accept"; strings.Join(got, "|") != want {
+		t.Fatalf("results = %q, want %q (one process for all inputs)", got, want)
+	}
+	req.Prompt = "three"
+	res, err := p.Send(context.Background(), req, func(Event) {})
+	if err != nil || res.Usage == nil || res.Usage.TotalTokens != 5 || res.Usage.CachedTokens != 1 {
+		t.Fatalf("third input: %+v, %v (usage must be per input)", res, err)
 	}
 }
 

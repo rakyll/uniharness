@@ -108,7 +108,7 @@ Lists the agents openh knows about.
 | Agent | `mcp` | `approvals` |
 |---|---|---|
 | `claude` | ✅ | ✅ |
-| `codex` | ✅ | ❌ |
+| `codex` | ✅ | ✅ |
 | `antigravity` | ✅ | ✅ |
 
 ---
@@ -240,7 +240,10 @@ client that streams the first input of a new session learns its id up front.
 | Field | Type | Description |
 |---|---|---|
 | `id` | string | Session id |
-| `agent`, `workdir`, `model`, `permission_mode` | string | Configuration from the first input (`workdir` with symlinks resolved) |
+| `agent` | string | Agent from the first input |
+| `workdir` | string | Working directory from the first input, with symlinks resolved |
+| `model` | string | Model from the first input, when one was set |
+| `permission_mode` | string | [Permission mode](#permission-modes) from the first input |
 | `mcp_servers` | string[] | Names of the session's MCP servers. Their configuration is never returned. |
 | `env` | string[] | Names of the session's environment variables. Values are never returned. |
 | `status` | string | `idle`, `running` or `closed` |
@@ -321,7 +324,7 @@ permission requests, publishes `status: closed` and removes the session.
 
 | `permission_mode` | Behavior |
 |---|---|
-| `ask` | Every permission prompt is forwarded to the client. See [permissions](#permissions). Used when `permission_mode` is omitted. Requires `capabilities.approvals`; agents without it (Codex) need an explicit mode. |
+| `ask` | Every permission prompt is forwarded to the client. See [permissions](#permissions). Used when `permission_mode` is omitted. Requires `capabilities.approvals`. |
 | `accept_edits` | File edits in the workdir are approved automatically. |
 | `bypass` | Everything is approved automatically. Rejected unless the server runs with `-allow-bypass`. |
 
@@ -329,7 +332,7 @@ How each agent implements them:
 
 | openh | Claude Code | Codex | Antigravity |
 |---|---|---|---|
-| `ask` | `--input-format stream-json --permission-prompt-tool stdio` | not supported | ACP mode `default` |
+| `ask` | `--input-format stream-json --permission-prompt-tool stdio` | `codex app-server`, approval policy `untrusted`, sandbox `workspace-write` | ACP mode `default` |
 | `accept_edits` | `--permission-mode acceptEdits` | `--full-auto` | ACP mode `accept-edits` |
 | `bypass` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `agy acp --dangerously-skip-permissions` |
 
@@ -338,7 +341,9 @@ its thinking. In `accept_edits` mode, permission requests it still sends are
 denied; these include calls to MCP tools, so use `ask` or `bypass` with
 [`mcp_servers`](#mcp-servers). Its MCP servers are passed in the ACP session
 setup calls. Claude Code
-runs with `--thinking-display summarized`. Some providers (e.g. Vertex AI)
+runs with `--thinking-display summarized`. Codex runs as `codex app-server`
+in `ask` mode, where it asks before file changes and before commands it does
+not know to be safe, and as `codex exec` in the other modes. Some providers (e.g. Vertex AI)
 still send no thinking text, so no `thinking` events appear.
 
 ## Permissions
@@ -428,7 +433,13 @@ Every event has the same envelope:
 | `seq` | Sequence number, increasing by one per session event. Used for resuming. |
 | `time` | When openh published the event |
 | `type` | Event type (below) |
-| `text`, `tool`, `status`, `error`, `id`, `input`, `usage` | Set depending on the type (`id` is the permission request id) |
+| `text` | Text of the event, depending on the type |
+| `tool` | Tool name, for tool and permission events |
+| `status` | Status, for `status` and permission events |
+| `error` | Error message, for `status` events of failed or canceled inputs |
+| `id` | Permission request id, for permission events |
+| `input` | Tool arguments, for `permission_request` events |
+| `usage` | Token usage, when the agent reports it |
 | `raw` | For events produced by the agent: the agent's original JSON output line, unmodified |
 
 | `type` | Fields | Meaning |
@@ -488,12 +499,12 @@ data: {"seq":12,"time":"…","type":"text","text":"…","raw":{…}}
 - An input that runs longer than `-input-timeout` (default 30 minutes) fails
   with error `"timed out"`.
 - Idle sessions are deleted after `-idle-ttl` (default 24 hours).
-- For Claude Code and Antigravity, a session keeps its agent process running
-  between inputs, so follow-up inputs skip the agent's startup. The process
+- For Claude Code, Antigravity and Codex in `ask` mode, a session keeps its
+  agent process running between inputs, so follow-up inputs skip the agent's startup. The process
   is stopped when an input is canceled or times out, when the session is
   deleted, or after `-process-idle-ttl` (default 10 minutes) without inputs;
-  the next input starts a new one that resumes the conversation. Codex starts
-  a new process for every input.
+  the next input starts a new one that resumes the conversation. Codex in
+  the other modes starts a new process for every input.
 - Sessions are stored in `-sessions-dir` (default `~/.openh/sessions`), one
   directory per session holding `session.json` and the event log
   `events.jsonl`, and are restored when the server starts. An input that was

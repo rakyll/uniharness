@@ -146,6 +146,7 @@ var (
 	_ Harness = (*Codex)(nil)
 	_ Harness = (*Antigravity)(nil)
 	_ Live    = (*Claude)(nil)
+	_ Live    = (*Codex)(nil)
 	_ Live    = (*Antigravity)(nil)
 )
 

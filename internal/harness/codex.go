@@ -3,9 +3,16 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"sync"
 )
 
-// Codex wraps OpenAI's Codex CLI (`codex`) in non-interactive `exec` mode:
+// Codex wraps OpenAI's Codex CLI (`codex`). With permission_mode "ask" it
+// runs Codex's app server, which asks its client for approvals and handles
+// all inputs of a session in one process (see codexAppParser):
+//
+//	codex app-server [-c mcp_servers...]
+//
+// The other modes use the non-interactive `exec` mode, one process per input:
 //
 //	codex exec --json --skip-git-repo-check [-m M] [sandbox flags] -C DIR -- PROMPT
 //	codex exec --json --skip-git-repo-check [...] -C DIR resume ID -- PROMPT
@@ -14,13 +21,10 @@ type Codex struct {
 	Path string
 }
 
-func (c *Codex) Name() string            { return "codex" }
-func (c *Codex) DisplayName() string     { return "Codex" }
-func (c *Codex) Binary() (string, error) { return lookBinary(c.Path, "codex") }
-
-// Capabilities: `codex exec` never asks for approval (it runs with a fixed
-// policy), so permission_mode "ask" is not supported.
-func (c *Codex) Capabilities() Capabilities { return Capabilities{MCP: true, Approvals: false} }
+func (c *Codex) Name() string               { return "codex" }
+func (c *Codex) DisplayName() string        { return "Codex" }
+func (c *Codex) Binary() (string, error)    { return lookBinary(c.Path, "codex") }
+func (c *Codex) Capabilities() Capabilities { return Capabilities{MCP: true, Approvals: true} }
 
 func (c *Codex) args(req Request) []string {
 	args := []string{"exec", "--json", "--skip-git-repo-check"}
@@ -48,6 +52,9 @@ func (c *Codex) args(req Request) []string {
 }
 
 func (c *Codex) Run(ctx context.Context, req Request, emit func(Event)) (Result, error) {
+	if req.PermissionMode == PermissionAsk {
+		return runOnce(ctx, c, req, emit)
+	}
 	bin, err := c.Binary()
 	if err != nil {
 		return Result{}, err
@@ -55,6 +62,39 @@ func (c *Codex) Run(ctx context.Context, req Request, emit func(Event)) (Result,
 	return runCommand(ctx, command{bin: bin, args: c.args(req), dir: req.WorkDir, env: req.Env},
 		&codexParser{nativeID: req.NativeSessionID}, emit)
 }
+
+// Start launches the app server for permission_mode "ask". In the other
+// modes there is no process to keep: every input runs `codex exec`.
+func (c *Codex) Start(req Request) (Process, error) {
+	bin, err := c.Binary()
+	if err != nil {
+		return nil, err
+	}
+	if req.PermissionMode != PermissionAsk {
+		return &codexExec{c: c, exited: make(chan struct{})}, nil
+	}
+	// TODO(security): as with `codex exec`, MCP servers are -c overrides.
+	args := append([]string{"app-server"}, codexMCPOverrides(req.MCPServers)...)
+	lp, err := startProcess(command{bin: bin, args: args, dir: req.WorkDir, env: req.Env}, newCodexAppParser(req))
+	if err != nil {
+		return nil, err
+	}
+	return lp, nil
+}
+
+// codexExec is the Process of a Codex session that runs `codex exec` for
+// every input.
+type codexExec struct {
+	c      *Codex
+	exited chan struct{}
+	once   sync.Once
+}
+
+func (e *codexExec) Send(ctx context.Context, req Request, emit func(Event)) (Result, error) {
+	return e.c.Run(ctx, req, emit)
+}
+func (e *codexExec) Exited() <-chan struct{} { return e.exited }
+func (e *codexExec) Close()                  { e.once.Do(func() { close(e.exited) }) }
 
 type codexParser struct {
 	nativeID string
