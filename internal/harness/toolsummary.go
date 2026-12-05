@@ -1,0 +1,51 @@
+package harness
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+// toolSummaryKeys are the argument names, in priority order, that best
+// describe what a tool call does (the shell command, the file, the URL...).
+var toolSummaryKeys = []string{
+	"command", "CommandLine", "cmd",
+	"file_path", "AbsolutePath", "TargetFile", "path", "Path",
+	"url", "Url", "pattern", "Pattern", "query", "Query",
+	"description", "prompt",
+}
+
+const maxToolSummary = 2000
+
+// toolSummary returns a short, human-readable description of a tool call's
+// arguments, or "" if none can be found.
+func toolSummary(input json.RawMessage) string {
+	if len(input) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(input, &m) != nil {
+		return ""
+	}
+	for _, k := range toolSummaryKeys {
+		var s string
+		switch v := m[k].(type) {
+		case string:
+			s = v
+		case []any: // e.g. codex-style ["bash", "-lc", "ls"]
+			parts := make([]string, 0, len(v))
+			for _, p := range v {
+				if ps, ok := p.(string); ok {
+					parts = append(parts, ps)
+				}
+			}
+			s = strings.Join(parts, " ")
+		}
+		if s = strings.TrimSpace(s); s != "" {
+			if len(s) > maxToolSummary {
+				s = s[:maxToolSummary] + "…"
+			}
+			return s
+		}
+	}
+	return ""
+}
