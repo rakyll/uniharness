@@ -7,4 +7,5 @@ Dockerfile
 README.md
 AGENTS.md
 Makefile
+docs/
 scripts/
