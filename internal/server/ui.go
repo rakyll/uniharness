@@ -115,7 +115,7 @@ func (s *Server) uiSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	sess, activeAgent, err := s.send(&req, agent)
+	sess, activeAgent, err := s.send(&req, agent, true)
 	if err != nil {
 		writeGRPCError(w, err)
 		return

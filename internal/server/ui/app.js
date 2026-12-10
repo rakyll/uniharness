@@ -191,9 +191,9 @@ function pickDefaultAgent() {
   if (last || def || usable[0]) select.value = (last || def || usable[0]).value;
 }
 
-function syncPermissionMode() {
+function syncPermissionMode(mode = state.permissionChoice) {
   const picker = $("permission-mode");
-  picker.value = state.permissionChoice;
+  picker.value = mode;
   picker.parentElement.dataset.mode = stripEnum(picker.value, "PERMISSION_MODE_");
 }
 
@@ -203,11 +203,12 @@ function agentName(id) {
 
 function showSessionControls(open) {
   $("new-controls").hidden = false;
-  $("permission-mode").parentElement.hidden = open;
+  $("permission-mode").parentElement.hidden = false;
   $("options-toggle").hidden = open;
   if (open) $("options").hidden = true;
   setCompactButton();
   $("agent").parentElement.title = open ? "Agent for the next message. Another agent takes over with the conversation so far." : "Agent";
+  $("permission-mode").parentElement.title = open ? "Permissions for the next message." : "Permissions";
 }
 
 function knownSessions() {
@@ -321,6 +322,7 @@ async function openSession(id) {
   $("welcome").hidden = true;
   showSessionControls(true);
   if (info.agent) $("agent").value = info.agent;
+  if (info.permission_mode) syncPermissionMode(info.permission_mode);
   renderQueue();
   renderInfo();
   setStatus(stripEnum(info.status, "STATUS_"));
@@ -950,6 +952,9 @@ function sendBody() {
   if (state.id) {
     body.session_id = state.id;
     if (state.info && $("agent").value && $("agent").value !== state.info.agent) body.agent = $("agent").value;
+    if (state.info && $("permission-mode").value && $("permission-mode").value !== state.info.permission_mode) {
+      body.permission_mode = $("permission-mode").value;
+    }
     return body;
   }
   if ($("agent").value) body.agent = $("agent").value;
@@ -961,6 +966,7 @@ function sendBody() {
 
 function grpcurl() {
   const { agent, ...protoBody } = sendBody();
+  if (state.id) delete protoBody.permission_mode;
   const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
   const tls = location.protocol === "https:" ? "" : "-plaintext ";
   const hdr = agent ? `-H ${q(`x-agent: ${agent}`)} ` : "";
@@ -974,6 +980,7 @@ async function submit(ev) {
     if (input.value.trim()) {
       const body = sendBody();
       if ($("agent").value) body.agent = $("agent").value;
+      if ($("permission-mode").value) body.permission_mode = $("permission-mode").value;
       queue(body);
       input.value = "";
       autoGrow();
@@ -994,6 +1001,9 @@ async function submit(ev) {
       $("session-id").value = "";
       rememberSession({ id: sess.id, title: clip(body.input.text, 60) });
       await openSession(sess.id);
+    } else {
+      state.info = sess;
+      renderInfo();
     }
   } catch (err) {
     showError(err);
@@ -1060,6 +1070,7 @@ function editQueued(body) {
   const draft = input.value.trim() ? input.value.replace(/\s+$/, "") + "\n\n" : "";
   input.value = draft + body.input.text;
   if (body.agent && state.agents[body.agent]) $("agent").value = body.agent;
+  if (body.permission_mode) syncPermissionMode(body.permission_mode);
   autoGrow();
   setSendButton();
   input.focus();
@@ -1073,8 +1084,12 @@ async function sendQueued() {
   state.flushing = true;
   const body = list[0];
   try {
-    await api("POST", "/ui/api/send", body);
+    const sess = await api("POST", "/ui/api/send", body);
     list.shift();
+    if (state.id === id) {
+      state.info = sess;
+      renderInfo();
+    }
   } catch (err) {
     if (err.status !== 409) {
       list.shift();
@@ -1144,8 +1159,11 @@ document.addEventListener("DOMContentLoaded", () => {
   setInspector(saved ? saved === "1" : window.matchMedia("(min-width: 1101px)").matches, false);
   $("composer").addEventListener("submit", submit);
   $("new-session").addEventListener("click", newSession);
-  $("agent").addEventListener("change", (ev) => { localStorage.setItem(AGENT_KEY, ev.target.value); syncPermissionMode(); });
-  $("permission-mode").addEventListener("change", (ev) => { state.permissionChoice = ev.target.value; syncPermissionMode(); });
+  $("agent").addEventListener("change", (ev) => { localStorage.setItem(AGENT_KEY, ev.target.value); });
+  $("permission-mode").addEventListener("change", (ev) => {
+    if (!state.id) state.permissionChoice = ev.target.value;
+    syncPermissionMode(ev.target.value);
+  });
   $("options-toggle").addEventListener("click", () => { $("options").hidden = !$("options").hidden; });
   $("compact").addEventListener("click", compact);
   $("copy-curl").addEventListener("click", (ev) => copy(grpcurl(), ev.currentTarget));

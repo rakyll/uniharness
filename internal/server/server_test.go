@@ -630,6 +630,19 @@ func TestUIBridgeListsAndSelectsAgents(t *testing.T) {
 		t.Fatalf("switched output = %q, want codex prefix", evs[2].GetOutput().GetText())
 	}
 
+	// Change permission_mode on a follow-up turn through the UI bridge.
+	resp, sess = do(t, ts, http.MethodPost, "/ui/api/send", `{"session_id":"`+id+`","permission_mode":"PERMISSION_MODE_ACCEPT_EDITS","input":{"text":"auto"}}`)
+	if resp.StatusCode != http.StatusOK || sess["permission_mode"] != "PERMISSION_MODE_ACCEPT_EDITS" {
+		t.Fatalf("ui permission change = %d %v", resp.StatusCode, sess)
+	}
+	recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	resp, _ = do(t, ts, http.MethodPost, "/ui/api/send", `{"session_id":"`+id+`","permission_mode":"PERMISSION_MODE_BYPASS","input":{"text":"nope"}}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("disallowed bypass via UI = %d, want 400", resp.StatusCode)
+	}
+
 	// Reject blank, duplicate, and unknown x-agent metadata values.
 	for name, md := range map[string]metadata.MD{
 		"blank":     metadata.Pairs("x-agent", " "),

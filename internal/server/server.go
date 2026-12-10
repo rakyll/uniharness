@@ -124,7 +124,7 @@ func (s *Server) Send(ctx context.Context, req *v1alpha1.SendRequest) (*v1alpha1
 	if err != nil {
 		return nil, err
 	}
-	pb, _, err := s.send(req, agent)
+	pb, _, err := s.send(req, agent, false)
 	return pb, err
 }
 
@@ -147,7 +147,7 @@ func agentFromContext(ctx context.Context) (string, error) {
 	return agent, nil
 }
 
-func (s *Server) send(req *v1alpha1.SendRequest, agent string) (*v1alpha1.Session, string, error) {
+func (s *Server) send(req *v1alpha1.SendRequest, agent string, allowPermChange bool) (*v1alpha1.Session, string, error) {
 	if _, err := normalizeAtespace(req.GetAtespace()); err != nil {
 		return nil, "", err
 	}
@@ -162,12 +162,16 @@ func (s *Server) send(req *v1alpha1.SendRequest, agent string) (*v1alpha1.Sessio
 	if err != nil {
 		return nil, "", err
 	}
-	if agent == "" {
-		if id == "" {
-			agent = s.agent.Name()
-		} else if _, err := s.mgr.Get(id); err != nil {
+	if id != "" {
+		if existing, err := s.mgr.Get(id); err == nil {
+			if !allowPermChange && pm != "" && string(existing.Info().PermissionMode) != pm {
+				return nil, "", status.Errorf(codes.FailedPrecondition, "session %q already exists with a different permission_mode", id)
+			}
+		} else if agent == "" {
 			agent = s.agent.Name()
 		}
+	} else if agent == "" {
+		agent = s.agent.Name()
 	}
 	p, err := s.mgr.Input(id, session.CreateOptions{
 		Agent:          agent,

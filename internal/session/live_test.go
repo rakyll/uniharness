@@ -199,3 +199,39 @@ func TestLiveProcessCompact(t *testing.T) {
 		t.Fatalf("result = %+v, want the same process", r)
 	}
 }
+
+// Changing permission_mode stops the running live process and launches a new
+// one that resumes the same native conversation under the new mode.
+func TestLiveProcessPermissionModeChange(t *testing.T) {
+	h := &liveHarness{}
+	m, _ := newTestManager(t, h)
+	p, err := m.Input("", CreateOptions{Agent: "fake", PermissionMode: string(harness.PermissionAsk)}, "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	id := p.Session().ID()
+
+	// Escalating to bypass while AllowBypass is false fails without touching the process.
+	if _, err := m.Input(id, CreateOptions{PermissionMode: string(harness.PermissionBypass)}, "nope"); err == nil {
+		t.Fatal("expected bypass change to be rejected when AllowBypass is false")
+	}
+	_, procs := h.snapshot()
+	if len(procs) != 1 || procs[0].closed() {
+		t.Fatalf("rejected permission change disturbed process: %d closed=%v", len(procs), procs[0].closed())
+	}
+
+	p, err = m.Input(id, CreateOptions{PermissionMode: string(harness.PermissionAcceptEdits)}, "two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	starts, procs := h.snapshot()
+	if len(starts) != 2 || starts[1].PermissionMode != harness.PermissionAcceptEdits || starts[1].NativeSessionID != "native-1" {
+		t.Fatalf("starts = %+v", starts)
+	}
+	waitClosed(t, procs[0])
+	if got := p.Session().Info().PermissionMode; got != harness.PermissionAcceptEdits {
+		t.Fatalf("session permission_mode = %q, want accept_edits", got)
+	}
+}

@@ -632,9 +632,11 @@ func ValidateInput(input string) error {
 // Input sends an input to session id, creating the session from cfg first
 // if it does not exist yet. An empty id always creates a new session with a
 // generated UUID. For an existing session, any cfg fields that are set must
-// match the session's configuration, except Agent: a different agent takes
-// over the session with this input (and with cfg.Model, or its default
-// model), and is given the conversation so far from the session's events.
+// match the session's configuration, except Agent (a different agent takes
+// over the session with this input, with cfg.Model or its default model, and
+// receives the conversation so far from the session's events) and
+// PermissionMode (a different allowed mode restarts the idle agent process so
+// the next turn resumes the native conversation with the new mode).
 func (m *Manager) Input(id string, cfg CreateOptions, input string) (*Pending, error) {
 	if err := ValidateInput(input); err != nil {
 		return nil, err
@@ -642,11 +644,11 @@ func (m *Manager) Input(id string, cfg CreateOptions, input string) (*Pending, e
 	for attempt := 0; attempt < 2; attempt++ {
 		if id != "" {
 			if s, err := m.Get(id); err == nil {
-				sw, err := m.checkConfig(s, cfg)
+				sw, pm, err := m.checkConfig(s, cfg)
 				if err != nil {
 					return nil, err
 				}
-				return m.send(id, input, sw)
+				return m.send(id, input, sw, pm)
 			}
 		}
 		if cfg.Agent == "" {
@@ -666,9 +668,10 @@ func (m *Manager) Input(id string, cfg CreateOptions, input string) (*Pending, e
 }
 
 // checkConfig verifies that the configuration fields set in cfg agree with
-// an existing session, so clients may repeat them on every input. When
-// cfg names another agent, it returns the switch to make instead.
-func (m *Manager) checkConfig(s *Session, cfg CreateOptions) (*agentSwitch, error) {
+// an existing session, so clients may repeat them on every input. When cfg
+// names another agent or permission mode, it returns the change to apply once
+// the session is verified idle.
+func (m *Manager) checkConfig(s *Session, cfg CreateOptions) (*agentSwitch, harness.PermissionMode, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mismatch := func(field string) error {
@@ -678,74 +681,78 @@ func (m *Manager) checkConfig(s *Session, cfg CreateOptions) (*agentSwitch, erro
 	if cfg.Agent != "" && cfg.Agent != s.h.Name() {
 		h, err := m.registry.Get(cfg.Agent)
 		if err != nil {
-			return nil, fmt.Errorf("%w: unknown agent %q", ErrInvalid, cfg.Agent)
+			return nil, "", fmt.Errorf("%w: unknown agent %q", ErrInvalid, cfg.Agent)
 		}
 		if _, err := h.Binary(); err != nil {
-			return nil, fmt.Errorf("%w: agent %q is not installed on this server", ErrInvalid, cfg.Agent)
+			return nil, "", fmt.Errorf("%w: agent %q is not installed on this server", ErrInvalid, cfg.Agent)
 		}
 		if err := validateToken("model", cfg.Model, 128); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		// Model names belong to an agent, so the new agent uses the model
 		// sent with the switch, or its default.
 		sw = &agentSwitch{h: h, model: cfg.Model}
 	} else if cfg.Model != "" && cfg.Model != s.model {
-		return nil, mismatch("model")
+		return nil, "", mismatch("model")
 	}
+	var nextPM harness.PermissionMode
 	if cfg.PermissionMode != "" {
 		pm, err := harness.ParsePermissionMode(cfg.PermissionMode)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+			return nil, "", fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		if pm == harness.PermissionBypass && !m.cfg.AllowBypass {
+			return nil, "", fmt.Errorf("%w: permission_mode %q is disabled on this server", ErrInvalid, harness.PermissionBypass)
 		}
 		if pm != s.permissionMode {
-			return nil, mismatch("permission_mode")
+			nextPM = pm
 		}
 	}
 	if cfg.MCPServers != nil {
 		mcp, err := harness.ValidateMCPServers(cfg.MCPServers, m.cfg.AllowMCPStdio)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+			return nil, "", fmt.Errorf("%w: %v", ErrInvalid, err)
 		}
 		if !reflect.DeepEqual(mcp, s.mcpServers) {
-			return nil, mismatch("mcp_servers")
+			return nil, "", mismatch("mcp_servers")
 		}
 	}
 	if cfg.Env != nil {
 		env, err := harness.ValidateEnv(cfg.Env)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+			return nil, "", fmt.Errorf("%w: %v", ErrInvalid, err)
 		}
 		if !reflect.DeepEqual(env, s.env) {
-			return nil, mismatch("env")
+			return nil, "", mismatch("env")
 		}
 	}
-	return sw, nil
+	return sw, nextPM, nil
 }
 
 // Send hands an input to the session's harness and returns immediately. Use
 // Pending.Done to wait for the harness to finish.
 func (m *Manager) Send(id, input string) (*Pending, error) {
-	return m.send(id, input, nil)
+	return m.send(id, input, nil, "")
 }
 
 // Compact asks the session's agent to compact its conversation and returns
 // immediately. The session is running until the agent is done, as it is for
 // an input. Use Pending.Done to wait for it.
 func (m *Manager) Compact(id string) (*Pending, error) {
-	return m.start(id, "", nil, true)
+	return m.start(id, "", nil, "", true)
 }
 
-// send is Send that first moves the session to another agent when sw is set.
-func (m *Manager) send(id, input string, sw *agentSwitch) (*Pending, error) {
+// send is Send that first applies any agent or permission mode change.
+func (m *Manager) send(id, input string, sw *agentSwitch, nextPM harness.PermissionMode) (*Pending, error) {
 	if err := ValidateInput(input); err != nil {
 		return nil, err
 	}
-	return m.start(id, input, sw, false)
+	return m.start(id, input, sw, nextPM, false)
 }
 
 // start runs an input, or a compaction of the agent's conversation, in the
 // background.
-func (m *Manager) start(id, input string, sw *agentSwitch, compact bool) (*Pending, error) {
+func (m *Manager) start(id, input string, sw *agentSwitch, nextPM harness.PermissionMode, compact bool) (*Pending, error) {
 	s, err := m.Get(id)
 	if err != nil {
 		return nil, err
@@ -770,6 +777,13 @@ func (m *Manager) start(id, input string, sw *agentSwitch, compact bool) (*Pendi
 		m.log.Info("session switched agent", "session", s.id, "from", s.h.Name(), "to", sw.h.Name())
 		m.stopProc(s.takeProcLocked())
 		s.h, s.model, s.nativeID, s.handoff = sw.h, sw.model, "", true
+	}
+	if nextPM != "" && nextPM != s.permissionMode {
+		// Permission flags are fixed at CLI launch: stop the live process so
+		// the next turn restarts it with the updated mode and resumes nativeID.
+		m.log.Info("session changed permission mode", "session", s.id, "from", s.permissionMode, "to", nextPM)
+		m.stopProc(s.takeProcLocked())
+		s.permissionMode = nextPM
 	}
 	if compact && (s.nativeID == "" || s.handoff) {
 		// The agent has no conversation yet: no input has reached it.
