@@ -34,7 +34,7 @@ RUN set -eux; \
       npm cache clean --force; \
     fi
 
-COPY --from=builder /out/uniharness /usr/local/bin/uniharness
+COPY --from=builder /out/uniharness /uniharness
 
 # Run as a non-root user (Claude Code also requires non-root for bypass mode).
 RUN useradd -m -s /bin/bash uniharness \
@@ -54,4 +54,4 @@ WORKDIR /workspace
 EXPOSE 7777
 
 # Publish only on loopback from the host (-p 127.0.0.1:7777:7777): the API has no auth.
-ENTRYPOINT ["uniharness", "-addr", "0.0.0.0:7777"]
+ENTRYPOINT ["/uniharness", "-addr", "0.0.0.0:7777"]
