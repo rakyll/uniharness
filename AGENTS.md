@@ -61,7 +61,7 @@ the same change.
   `See [permissions](#permissions).`
 - State limits as exact numbers with units (`2 MiB`, `8,192 bytes`,
   `10,000 events`) and also list them in the "Limits" table.
-- Describe server flags by name and default: `` `-input-timeout` (default 30 minutes) ``.
+- Describe server flags by name and default: `` `-run-timeout` (default 30 minutes) ``.
 - No "currently", "new", "now supports" or other history. No implementation
   detail unless a client can observe it.
 

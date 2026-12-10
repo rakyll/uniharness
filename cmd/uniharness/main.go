@@ -37,7 +37,7 @@ func run() error {
 		agentName        = flag.String("agent", "", "default agent for gRPC AgentService sessions: agy, claude or codex (default: first installed)")
 		allowBypass      = flag.Bool("allow-bypass", false, `allow sessions with PERMISSION_MODE_BYPASS (agent runs tools without approval)`)
 		agentIdleTimeout = flag.Duration("agent-idle-timeout", 10*time.Minute, "stop a session's agent process after it has been idle this long (it restarts on the next input)")
-		inputTimeout     = flag.Duration("input-timeout", 30*time.Minute, "maximum time an agent may spend on one input")
+		runTimeout       = flag.Duration("run-timeout", 30*time.Minute, "maximum time an agent may spend on one run (input or compaction)")
 		configDir        = flag.String("config-dir", "", `directory where uniharness keeps its files, such as sessions (default "~/.uniharness"; "none" keeps everything in memory)`)
 		tlsCert          = flag.String("tls-cert", "", "TLS certificate file")
 		tlsKey           = flag.String("tls-key", "", "TLS key file")
@@ -86,7 +86,7 @@ func run() error {
 		WorkDir:          *workDir,
 		AllowBypass:      *allowBypass,
 		AgentIdleTimeout: *agentIdleTimeout,
-		InputTimeout:     *inputTimeout,
+		RunTimeout:       *runTimeout,
 		SessionsDir:      sessionsDir,
 		Logger:           log,
 	}, reg)

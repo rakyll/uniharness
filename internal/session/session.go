@@ -76,8 +76,8 @@ type Config struct {
 	AllowBypass bool
 	// AllowMCPStdio permits MCP servers that spawn local commands.
 	AllowMCPStdio bool
-	// InputTimeout bounds how long a harness may spend on one input (0 = 30m).
-	InputTimeout time.Duration
+	// RunTimeout bounds how long a harness may spend on one input or compaction (0 = 30m).
+	RunTimeout time.Duration
 	// AgentIdleTimeout stops a session's agent process after it has been idle
 	// this long (0 = 10m). Agents that support it (see harness.Live) keep
 	// one process per session between inputs so follow-ups start faster;
@@ -394,8 +394,8 @@ func NewManager(cfg Config, reg *harness.Registry) (*Manager, error) {
 		return nil, fmt.Errorf("workdir %q is not a directory", cfg.WorkDir)
 	}
 	cfg.WorkDir = wd
-	if cfg.InputTimeout <= 0 {
-		cfg.InputTimeout = 30 * time.Minute
+	if cfg.RunTimeout <= 0 {
+		cfg.RunTimeout = 30 * time.Minute
 	}
 	if cfg.AgentIdleTimeout <= 0 {
 		cfg.AgentIdleTimeout = 10 * time.Minute
@@ -794,7 +794,7 @@ func (m *Manager) start(id, input string, sw *agentSwitch, nextPM harness.Permis
 	if s.handoff {
 		prompt = handoffPrompt(s.events, input)
 	}
-	ctx, cancel := context.WithTimeout(m.baseCtx, m.cfg.InputTimeout)
+	ctx, cancel := context.WithTimeout(m.baseCtx, m.cfg.RunTimeout)
 	res := &Result{SessionID: s.id, Status: ResultRunning, Input: input, StartedAt: time.Now().UTC()}
 	p := &Pending{s: s, res: res, done: make(chan struct{}), compact: compact}
 	req := harness.Request{

@@ -65,7 +65,7 @@ Standard gRPC health checking (`grpc.health.v1.Health`) is also registered.
 | `-agent` | first installed | Default agent for gRPC sessions: `agy`, `claude` or `codex` |
 | `-workdir` | current directory | Directory the agent works in |
 | `-allow-bypass` | `false` | Allow `PERMISSION_MODE_BYPASS` |
-| `-input-timeout` | `30m` | Maximum time for one input or compaction |
+| `-run-timeout` | `30m` | Maximum time for one run (input or compaction) |
 | `-config-dir` | `~/.uniharness` | Where uniharness keeps its files, such as sessions (`none` keeps them in memory) |
 | `-agent-idle-timeout` | `10m` | Stop a session's agent process after it has been idle this long |
 | `-disallow-ui` | `false` | Do not serve the web UI under `/ui/` |
