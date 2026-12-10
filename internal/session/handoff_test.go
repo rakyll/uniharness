@@ -75,9 +75,12 @@ func TestSwitchAgent(t *testing.T) {
 	replay, _, cancel := s.Subscribe(0)
 	cancel()
 	var agents []string
+	var curAgent string
 	for _, e := range replay {
 		if e.Type == EventStatus && e.Status == string(StatusRunning) {
-			agents = append(agents, e.Agent+":"+e.Text)
+			curAgent = e.Agent
+		} else if e.Type == EventInput {
+			agents = append(agents, curAgent+":"+e.Text)
 		}
 	}
 	if got := strings.Join(agents, ","); got != "fake:first question,other:second question" {
@@ -145,13 +148,15 @@ func TestTranscript(t *testing.T) {
 		ev(harness.EventText, "", "tail of an input that is no longer retained"),
 		ev(EventStatus, "completed", "old answer"),
 		ev(EventStatus, "idle", ""),
-		ev(EventStatus, "running", "one"),
+		ev(EventStatus, "running", ""),
+		ev(EventInput, "", "one"),
 		{Event: harness.Event{Type: harness.EventToolUse, Tool: "Bash", Text: "go test ./..."}},
 		ev(harness.EventText, "", "partial "),
 		ev(harness.EventText, "", "answer"),
 		{Status: "canceled", Error: "canceled", Event: harness.Event{Type: EventStatus}},
 		ev(EventStatus, "idle", ""),
-		ev(EventStatus, "running", "two"),
+		ev(EventStatus, "running", ""),
+		ev(EventInput, "", "two"),
 		ev(EventStatus, "completed", "second answer"),
 	}
 	want := "User: one\n\nAssistant:\n[tool Bash go test ./...]\npartial answer\n[canceled by the user]\n\n" +

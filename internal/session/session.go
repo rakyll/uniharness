@@ -58,6 +58,8 @@ const (
 const (
 	// EventStatus reports a session state change; see StreamEvent.Status.
 	EventStatus harness.EventType = "status"
+	// EventInput records the prompt text accepted for an input.
+	EventInput harness.EventType = "input"
 	// EventPermissionRequest asks the client to approve a tool use
 	// (permission_mode "ask"). Answer it with Manager.Respond.
 	EventPermissionRequest harness.EventType = "permission_request"
@@ -146,9 +148,9 @@ type StreamEvent struct {
 	Seq  int64     `json:"seq"`
 	Time time.Time `json:"time"`
 	// Status is set on "status" events: "running" when the session accepts
-	// an input (text holds the input); "completed", "failed" or "canceled"
-	// when the harness is done with it (text holds the output, error the
-	// reason); then "idle"; and "closed" when the session goes away.
+	// an input or compaction; "completed", "failed" or "canceled" when the
+	// harness is done with it (text holds the output, error the reason);
+	// then "idle"; and "closed" when the session goes away.
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
 	// Agent is set on "running" status events: the agent handling the input.
@@ -313,12 +315,18 @@ func (s *Session) publishStatusLocked(status, errMsg string, compaction bool, ev
 }
 
 // publishRunningLocked publishes the status event that starts an input or
-// a compaction. It returns the event's sequence number. s.mu must be held.
+// a compaction, followed by an EventInput for non-compaction inputs. It
+// returns the running status event's sequence number. s.mu must be held.
 func (s *Session) publishRunningLocked(input string, compaction bool) int64 {
+	now := time.Now().UTC()
 	s.nextSeq++
-	se := StreamEvent{Seq: s.nextSeq, Time: time.Now().UTC(), Status: string(StatusRunning), Agent: s.h.Name(), Compaction: compaction,
-		Event: harness.Event{Type: EventStatus, Text: input}}
+	se := StreamEvent{Seq: s.nextSeq, Time: now, Status: string(StatusRunning), Agent: s.h.Name(), Compaction: compaction,
+		Event: harness.Event{Type: EventStatus}}
 	s.appendLocked(se)
+	if !compaction {
+		s.nextSeq++
+		s.appendLocked(StreamEvent{Seq: s.nextSeq, Time: now, Event: harness.Event{Type: EventInput, Text: input}})
+	}
 	return se.Seq
 }
 
@@ -802,10 +810,12 @@ func (m *Manager) start(id, input string, sw *agentSwitch, compact bool) (*Pendi
 
 func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 	s := p.s
+	sawText := false
 	emit := func(ev harness.Event) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if ev.Type == harness.EventSession {
+		switch ev.Type {
+		case harness.EventSession:
 			// Native session ids are an internal detail used for resuming.
 			if ev.NativeID != "" && ev.NativeID != s.nativeID {
 				// The agent has a conversation of its own now, which
@@ -814,6 +824,14 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 				s.saveLocked()
 			}
 			return
+		case harness.EventResult, harness.EventUsage:
+			// Final answer and token usage are reported on the terminal result
+			// instead of separate log events so sequence numbers match AgentService.
+			return
+		case harness.EventText:
+			if ev.Text != "" {
+				sawText = true
+			}
 		}
 		s.publishLocked(ev)
 	}
@@ -850,6 +868,9 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 	default:
 		res.Status, res.Output = ResultCompleted, out.Text
 		s.handoff = false
+		if !p.compact && !sawText && res.Output != "" {
+			s.publishLocked(harness.Event{Type: harness.EventText, Text: res.Output})
+		}
 	}
 	s.publishStatusLocked(string(res.Status), res.Error, p.compact, harness.Event{Type: EventStatus, Text: res.Output, Usage: res.Usage})
 	if s.status != StatusClosed {

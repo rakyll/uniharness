@@ -1,36 +1,60 @@
 package main
 
 import (
-	"strings"
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/rakyll/uniharness/internal/harness"
 )
 
-func TestAllowedAgents(t *testing.T) {
-	all := []harness.Harness{&harness.Claude{}, &harness.Codex{}, &harness.Antigravity{}}
+type stubHarness struct {
+	name      string
+	installed bool
+}
+
+func (s stubHarness) Name() string        { return s.name }
+func (s stubHarness) DisplayName() string { return s.name }
+func (s stubHarness) Binary() (string, error) {
+	if !s.installed {
+		return "", errors.New("not installed")
+	}
+	return "/usr/bin/" + s.name, nil
+}
+func (s stubHarness) Run(context.Context, harness.Request, func(harness.Event)) (harness.Result, error) {
+	return harness.Result{}, nil
+}
+func (s stubHarness) Compact(context.Context, harness.Request, func(harness.Event)) (harness.Result, error) {
+	return harness.Result{}, nil
+}
+
+func TestSelectAgent(t *testing.T) {
+	all := []harness.Harness{
+		stubHarness{name: "agy", installed: false},
+		stubHarness{name: "claude", installed: true},
+		stubHarness{name: "codex", installed: true},
+	}
 	for _, tc := range []struct {
-		allow string
-		want  string // "" means an error
+		name string
+		want string // "" means error
 	}{
-		{"", "claude,codex,agy"},
-		{" ", "claude,codex,agy"},
+		{"", "claude"},
+		{" ", "claude"},
+		{"agy", "agy"},
 		{"claude", "claude"},
-		{"codex, claude", "claude,codex"},
-		{"claude,claude", "claude"},
-		{"any", ""},
-		{"claude,", ""},
+		{"codex", "codex"},
 		{"gpt", ""},
 		{"Claude", ""},
 	} {
-		got, err := allowedAgents(tc.allow, all...)
-		var names []string
-		for _, h := range got {
-			names = append(names, h.Name())
+		got, err := selectAgent(tc.name, all...)
+		if (err != nil) != (tc.want == "") || (err == nil && got.Name() != tc.want) {
+			t.Errorf("selectAgent(%q) = %v, %v; want %q", tc.name, got, err, tc.want)
 		}
-		if (err != nil) != (tc.want == "") || strings.Join(names, ",") != tc.want {
-			t.Errorf("allowedAgents(%q) = %v, %v; want %q", tc.allow, names, err, tc.want)
-		}
+	}
+
+	none := []harness.Harness{stubHarness{name: "agy"}, stubHarness{name: "claude"}}
+	if _, err := selectAgent("", none...); err == nil {
+		t.Fatal("selectAgent with no installed agents succeeded; want error")
 	}
 }
 

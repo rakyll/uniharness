@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.24-bookworm AS builder
+FROM golang:1.25-bookworm AS builder
 
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY . .
 
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/uniharness ./cmd/uniharness
@@ -54,7 +54,7 @@ WORKDIR /workspace
 EXPOSE 7777
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:7777/healthz || exit 1
+  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/7777' || exit 1
 
 # Publish only on loopback from the host (-p 127.0.0.1:7777:7777): the API has no auth.
 ENTRYPOINT ["uniharness", "-addr", "0.0.0.0:7777"]

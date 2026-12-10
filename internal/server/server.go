@@ -1,406 +1,543 @@
-// Package server exposes uniharness's session-based HTTP API.
+// Package server exposes uniharness over the ax.v1alpha1.AgentService gRPC
+// API, with an optional embedded web UI and private HTTP/SSE bridge under /ui/.
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/rakyll/uniharness/api/v1alpha1"
 	"github.com/rakyll/uniharness/internal/harness"
 	"github.com/rakyll/uniharness/internal/session"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Version is reported by the health endpoint.
+// Version is reported in logs and the embedded web UI.
 var Version = "0.1.0-dev"
 
-const maxBodyBytes = 2 << 20 // inputs are capped at 1 MiB; leave headroom for JSON
+const (
+	defaultAtespace = "default"
+	maxBodyBytes    = 2 << 20 // inputs are capped at 1 MiB; leave headroom for framing
+)
 
-// Config configures the HTTP server.
+// Config configures the server.
 type Config struct {
-	// DisallowUI turns off the web UI under /ui/.
+	// Agent is the registered harness name served by AgentService. Required.
+	Agent string
+	// DisallowUI turns off the web UI and its /ui/api/ bridge.
 	DisallowUI bool
 	Logger     *slog.Logger
 }
 
-// Server is the uniharness HTTP API.
+// Server implements ax.v1alpha1.AgentServiceServer and optionally serves the
+// embedded web UI alongside gRPC via ServeHTTP.
 type Server struct {
-	mgr     *session.Manager
-	log     *slog.Logger
-	handler http.Handler
+	v1alpha1.UnimplementedAgentServiceServer
+
+	mgr   *session.Manager
+	agent harness.Harness
+	log   *slog.Logger
+	grpc  *grpc.Server
+	ui    http.Handler
 }
 
-// New builds the API handler.
-func New(mgr *session.Manager, cfg Config) (*Server, error) {
+// New builds the gRPC server and optional UI HTTP handler.
+func New(mgr *session.Manager, cfg Config, grpcOpts ...grpc.ServerOption) (*Server, error) {
+	if cfg.Agent == "" {
+		return nil, errors.New("agent is required")
+	}
+	h, err := mgr.Registry().Get(cfg.Agent)
+	if err != nil {
+		return nil, fmt.Errorf("agent %q: %w", cfg.Agent, err)
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	s := &Server{mgr: mgr, log: cfg.Logger}
+	s := &Server{mgr: mgr, agent: h, log: cfg.Logger}
 
-	api := http.NewServeMux()
-	api.HandleFunc("GET /v1/agents", s.listAgents)
-	api.HandleFunc("POST /v1/sessions", s.sendInput)
-	api.HandleFunc("GET /v1/sessions/{id}", s.getSession)
-	api.HandleFunc("DELETE /v1/sessions/{id}", s.deleteSession)
-	api.HandleFunc("POST /v1/sessions/{id}", s.sendInput)
-	api.HandleFunc("POST /v1/sessions/{id}/cancel", s.cancelInput)
-	api.HandleFunc("POST /v1/sessions/{id}/compactions", s.compact)
-	api.HandleFunc("POST /v1/sessions/{id}/permission", s.answerPermission)
-	api.HandleFunc("GET /v1/sessions/{id}/events", s.streamEvents)
-
-	root := http.NewServeMux()
-	root.HandleFunc("GET /healthz", s.health)
-	root.Handle("/v1/", api)
-	if !cfg.DisallowUI {
-		root.Handle("GET /ui/", uiHandler())
-		root.Handle("GET /ui", http.RedirectHandler("/ui/", http.StatusFound))
+	opts := []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(maxBodyBytes),
+		grpc.ChainUnaryInterceptor(s.unaryInterceptor),
+		grpc.ChainStreamInterceptor(s.streamInterceptor),
 	}
-	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, http.StatusNotFound, "not_found", "not found")
-	})
+	opts = append(opts, grpcOpts...)
+	s.grpc = grpc.NewServer(opts...)
+	v1alpha1.RegisterAgentServiceServer(s.grpc, s)
 
-	s.handler = s.recoverer(s.logRequests(securityHeaders(localOnly(jsonErrors(root)))))
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	hs.SetServingStatus(v1alpha1.AgentService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(s.grpc, hs)
+
+	if !cfg.DisallowUI {
+		s.ui = s.newUIHandler()
+	}
 	return s, nil
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
+// GRPCServer returns the underlying gRPC server.
+func (s *Server) GRPCServer() *grpc.Server { return s.grpc }
 
-// ---- handlers ---------------------------------------------------------------
-
-func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": Version, "workdir": s.mgr.WorkDir()})
-}
-
-type agentInfo struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name"`
-	Available   bool   `json:"available"`
-	Binary      string `json:"binary,omitempty"`
-}
-
-func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
-	var out []agentInfo
-	for _, h := range s.mgr.Registry().List() {
-		hi := agentInfo{Name: h.Name(), DisplayName: h.DisplayName()}
-		if bin, err := h.Binary(); err == nil {
-			hi.Available, hi.Binary = true, bin
-		}
-		out = append(out, hi)
+// ServeHTTP dispatches HTTP/2 gRPC calls to the gRPC server and all other
+// requests to the embedded UI handler when enabled.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor == 2 && isGRPCContentType(r.Header.Get("Content-Type")) {
+		s.grpc.ServeHTTP(w, r)
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
+	if s.ui != nil {
+		s.ui.ServeHTTP(w, r)
+		return
+	}
+	http.NotFound(w, r)
 }
 
-func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.mgr.Get(r.PathValue("id"))
+func isGRPCContentType(ct string) bool {
+	return ct == "application/grpc" ||
+		strings.HasPrefix(ct, "application/grpc+") ||
+		strings.HasPrefix(ct, "application/grpc;")
+}
+
+// ---- AgentService RPCs ------------------------------------------------------
+
+// Send sends an input to a session, creating it if it does not exist, and
+// returns the session in STATUS_RUNNING without waiting for the agent.
+func (s *Server) Send(ctx context.Context, req *v1alpha1.SendRequest) (*v1alpha1.Session, error) {
+	pb, _, err := s.send(req, "")
+	return pb, err
+}
+
+func (s *Server) send(req *v1alpha1.SendRequest, agent string) (*v1alpha1.Session, string, error) {
+	if _, err := normalizeAtespace(req.GetAtespace()); err != nil {
+		return nil, "", err
+	}
+	id := req.GetSessionId()
+	if id != "" && !isUUID(id) {
+		return nil, "", status.Error(codes.InvalidArgument, "session_id must be a UUID")
+	}
+	if req.GetInput() == nil {
+		return nil, "", status.Error(codes.InvalidArgument, "input is required")
+	}
+	pm, err := permissionModeFromProto(req.GetPermissionMode())
 	if err != nil {
-		s.writeSessionError(w, err)
-		return
+		return nil, "", err
 	}
-	writeJSON(w, http.StatusOK, sess.Info())
-}
-
-func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
-	if err := s.mgr.Delete(r.PathValue("id")); err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// inputRequest sends an input to a session. The session is created on its
-// first input, from the configuration fields; on later inputs those fields
-// may be omitted, and must match the session if present.
-type inputRequest struct {
-	Input string `json:"input"`
-	// Mode selects how the response is delivered:
-	//   "default"    (or empty) block until the harness is done and return the result
-	//   "background" return 202 immediately; poll the session or watch /events
-	//   "stream"     respond with a Server-Sent Events stream until the harness is done
-	Mode string `json:"mode"`
-
-	Agent          string                       `json:"agent"`
-	Model          string                       `json:"model"`
-	PermissionMode string                       `json:"permission_mode"`
-	MCPServers     map[string]harness.MCPServer `json:"mcp_servers"`
-	Env            map[string]string            `json:"env"`
-}
-
-// sendInput handles POST /v1/sessions (new session with a generated id) and
-// POST /v1/sessions/{id} (existing session, or a new one with that id).
-func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
-	var req inputRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	switch req.Mode {
-	case "", "default", "background", "stream":
-	default:
-		writeError(w, http.StatusBadRequest, "invalid_request", `mode must be "default", "background" or "stream"`)
-		return
-	}
-	p, err := s.mgr.Input(r.PathValue("id"), session.CreateOptions{
-		Agent: req.Agent, Model: req.Model,
-		PermissionMode: req.PermissionMode, MCPServers: req.MCPServers, Env: req.Env,
-	}, req.Input)
-	if err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	sess := p.Session()
-	w.Header().Set("Location", "/v1/sessions/"+sess.ID())
-	switch req.Mode {
-	case "background":
-		writeJSON(w, http.StatusAccepted, p.Result())
-	case "stream":
-		s.streamInput(w, r, sess, p)
-	default:
-		select {
-		case <-p.Done():
-		case <-r.Context().Done():
-			// Client went away; the harness keeps going. The outcome shows up
-			// as last_result on the session and in /events.
-			return
+	if agent == "" {
+		if id == "" {
+			agent = s.agent.Name()
+		} else if _, err := s.mgr.Get(id); err != nil {
+			agent = s.agent.Name()
 		}
-		writeJSON(w, http.StatusOK, p.Result())
 	}
-}
-
-func (s *Server) cancelInput(w http.ResponseWriter, r *http.Request) {
-	if err := s.mgr.Cancel(r.PathValue("id")); err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "canceling"})
-}
-
-// compaction is the outcome of a compaction.
-type compaction struct {
-	SessionID  string               `json:"session_id"`
-	Status     session.ResultStatus `json:"status"`
-	Usage      *harness.Usage       `json:"usage,omitempty"`
-	Error      string               `json:"error,omitempty"`
-	StartedAt  time.Time            `json:"started_at"`
-	FinishedAt *time.Time           `json:"finished_at,omitempty"`
-}
-
-// compact asks the session's agent to compact its conversation and waits
-// until it is done.
-func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
-	p, err := s.mgr.Compact(r.PathValue("id"))
+	p, err := s.mgr.Input(id, session.CreateOptions{
+		Agent:          agent,
+		PermissionMode: pm,
+	}, req.GetInput().GetText())
 	if err != nil {
-		s.writeSessionError(w, err)
-		return
+		return nil, "", s.grpcError(err)
 	}
-	select {
-	case <-p.Done():
-	case <-r.Context().Done():
-		return // the client went away; the agent keeps going
-	}
-	res := p.Result()
-	if res.Usage != nil && *res.Usage == (harness.Usage{}) {
-		res.Usage = nil // the agent reported none
-	}
-	if res.Status == session.ResultFailed && res.Output != "" {
-		res.Error = res.Output // what the agent said went wrong
-	}
-	writeJSON(w, http.StatusOK, compaction{SessionID: res.SessionID, Status: res.Status, Usage: res.Usage,
-		Error: res.Error, StartedAt: res.StartedAt, FinishedAt: res.FinishedAt})
+	info := p.Session().Info()
+	pb := sessionToProto(info)
+	pb.Status = v1alpha1.Status_STATUS_RUNNING
+	return pb, info.Agent, nil
 }
 
-type permissionRequest struct {
-	ID       string `json:"id"`
-	Decision string `json:"decision"` // "allow" or "deny"
-	Message  string `json:"message"`  // optional; shown to the agent on deny
-}
-
-// answerPermission approves or denies a pending permission request of a
-// session in permission_mode "ask".
-func (s *Server) answerPermission(w http.ResponseWriter, r *http.Request) {
-	var req permissionRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.Decision != "allow" && req.Decision != "deny" {
-		writeError(w, http.StatusBadRequest, "invalid_request", `decision must be "allow" or "deny"`)
-		return
-	}
-	if req.ID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
-		return
-	}
-	if err := s.mgr.Respond(r.PathValue("id"), req.ID, req.Decision == "allow", req.Message); err != nil {
-		s.writeSessionError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"id": req.ID, "decision": req.Decision})
-}
-
-// ---- SSE ----------------------------------------------------------------------
-
-// streamEvents streams the session's event log as Server-Sent Events.
-// Resume with ?since=SEQ or the standard Last-Event-ID header.
-func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.mgr.Get(r.PathValue("id"))
+// GetSession returns the current state of a session.
+func (s *Server) GetSession(ctx context.Context, req *v1alpha1.GetSessionRequest) (*v1alpha1.Session, error) {
+	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
-		s.writeSessionError(w, err)
-		return
+		return nil, err
 	}
-	after := int64(0)
-	if v := r.URL.Query().Get("since"); v != "" {
-		after, err = strconv.ParseInt(v, 10, 64)
-	} else if v := r.Header.Get("Last-Event-ID"); v != "" {
-		after, err = strconv.ParseInt(v, 10, 64)
+	sess, err := s.mgr.Get(id)
+	if err != nil {
+		return nil, s.grpcError(err)
 	}
-	if err != nil || after < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_request", "since must be a non-negative integer")
-		return
-	}
-	s.sse(w, r, sess, after, func(ev session.StreamEvent) (send, stop bool) { return true, false })
+	return sessionToProto(sess.Info()), nil
 }
 
-// streamInput streams the events caused by one input, from the moment it was
-// accepted until the harness is done with it. A session handles one input
-// at a time, so every event in that range belongs to this input.
-func (s *Server) streamInput(w http.ResponseWriter, r *http.Request, sess *session.Session, p *session.Pending) {
-	s.sse(w, r, sess, p.FirstSeq()-1, func(ev session.StreamEvent) (send, stop bool) {
-		if ev.Type != session.EventStatus {
-			return true, false
-		}
-		switch ev.Status {
-		case string(session.ResultCompleted), string(session.ResultFailed), string(session.ResultCanceled), string(session.StatusClosed):
-			return true, true
-		}
-		return true, false
-	})
-}
-
-func (s *Server) sse(w http.ResponseWriter, r *http.Request, sess *session.Session, after int64,
-	filter func(session.StreamEvent) (send, stop bool)) {
-	rc := http.NewResponseController(w)
-	replay, ch, cancel := sess.Subscribe(after)
+// StreamEvents replays retained session events with seq > since_seq and then
+// streams new events until STATUS_CLOSED.
+func (s *Server) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.ServerStreamingServer[v1alpha1.Event]) error {
+	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	if err != nil {
+		return err
+	}
+	since := req.GetSinceSeq()
+	if since < 0 {
+		return status.Error(codes.InvalidArgument, "since_seq must be a non-negative integer")
+	}
+	sess, err := s.mgr.Get(id)
+	if err != nil {
+		return s.grpcError(err)
+	}
+	replay, ch, cancel := sess.Subscribe(since)
 	defer cancel()
 
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Connection", "keep-alive")
-	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	_ = rc.Flush()
-
-	write := func(ev session.StreamEvent) (stop bool, err error) {
-		send, stop := filter(ev)
-		if !send {
-			return stop, nil
+	send := func(ev session.StreamEvent) (closed bool, err error) {
+		pb, ok := eventToProto(ev)
+		if !ok {
+			return false, nil
 		}
-		data, err := json.Marshal(ev)
-		if err != nil {
-			return true, err
+		if err := stream.Send(pb); err != nil {
+			return false, err
 		}
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, data); err != nil {
-			return true, err
-		}
-		return stop, rc.Flush()
+		return ev.Type == session.EventStatus && ev.Status == string(session.StatusClosed), nil
 	}
 
 	for _, ev := range replay {
-		if stop, err := write(ev); stop || err != nil {
-			return
+		closed, err := send(ev)
+		if err != nil {
+			return err
+		}
+		if closed {
+			return nil
 		}
 	}
-	heartbeat := time.NewTicker(15 * time.Second)
-	defer heartbeat.Stop()
+	ctx := stream.Context()
 	for {
 		select {
-		case <-r.Context().Done():
-			return
-		case <-heartbeat.C:
-			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
-				return
-			}
-			if rc.Flush() != nil {
-				return
-			}
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
 		case ev, ok := <-ch:
 			if !ok {
-				return
+				if sess.Info().Status == session.StatusClosed {
+					return nil
+				}
+				if _, err := s.mgr.Get(id); err != nil {
+					return status.Error(codes.Unavailable, "server shutting down")
+				}
+				return status.Error(codes.ResourceExhausted, "event stream lagged behind; reconnect with since_seq")
 			}
-			if stop, err := write(ev); stop || err != nil {
-				return
+			closed, err := send(ev)
+			if err != nil {
+				return err
+			}
+			if closed {
+				return nil
 			}
 		}
 	}
 }
 
-// ---- helpers -----------------------------------------------------------------
-
-type apiError struct {
-	Error struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+// Cancel interrupts the input or compaction currently running in a session.
+func (s *Server) Cancel(ctx context.Context, req *v1alpha1.CancelRequest) (*emptypb.Empty, error) {
+	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.mgr.Cancel(id); err != nil {
+		return nil, s.grpcError(err)
+	}
+	return &emptypb.Empty{}, nil
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(v)
+// AnswerPermission approves or denies a pending permission request.
+func (s *Server) AnswerPermission(ctx context.Context, req *v1alpha1.AnswerPermissionRequest) (*emptypb.Empty, error) {
+	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	if req.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	var allow bool
+	switch req.GetDecision() {
+	case v1alpha1.PermissionDecision_PERMISSION_DECISION_ALLOW:
+		allow = true
+	case v1alpha1.PermissionDecision_PERMISSION_DECISION_DENY:
+		allow = false
+	default:
+		return nil, status.Error(codes.InvalidArgument, "decision must be ALLOW or DENY")
+	}
+	if err := s.mgr.Respond(id, req.GetId(), allow, req.GetMessage()); err != nil {
+		return nil, s.grpcError(err)
+	}
+	return &emptypb.Empty{}, nil
 }
 
-func writeError(w http.ResponseWriter, status int, code, msg string) {
-	var e apiError
-	e.Error.Code, e.Error.Message = code, msg
-	writeJSON(w, status, e)
+// CompactSession asks the session's agent to compact its conversation and
+// waits until the compaction finishes.
+func (s *Server) CompactSession(ctx context.Context, req *v1alpha1.CompactSessionRequest) (*v1alpha1.CompactionResponse, error) {
+	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	p, err := s.mgr.Compact(id)
+	if err != nil {
+		return nil, s.grpcError(err)
+	}
+	select {
+	case <-p.Done():
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	res := p.Result()
+	if res.Status == session.ResultFailed && res.Output != "" {
+		res.Error = res.Output
+	}
+	resp := &v1alpha1.CompactionResponse{
+		Status:    statusToProto(string(res.Status)),
+		Usage:     usageToProto(res.Usage),
+		Error:     res.Error,
+		StartTime: timestamppb.New(res.StartedAt),
+	}
+	if res.FinishedAt != nil {
+		resp.FinishTime = timestamppb.New(*res.FinishedAt)
+	}
+	return resp, nil
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
-			return false
+// DeleteSession closes and removes a session.
+func (s *Server) DeleteSession(ctx context.Context, req *v1alpha1.DeleteSessionRequest) (*emptypb.Empty, error) {
+	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.mgr.Delete(id); err != nil {
+		return nil, s.grpcError(err)
+	}
+	return &emptypb.Empty{}, nil
+}
+
+// ---- interceptors -----------------------------------------------------------
+
+func (s *Server) unaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	start := time.Now()
+	defer func() {
+		if v := recover(); v != nil {
+			s.log.Error("panic in rpc", "method", info.FullMethod, "panic", v)
+			err = status.Error(codes.Internal, "internal server error")
 		}
-		if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
-			writeError(w, http.StatusBadRequest, "invalid_request", "unknown field "+field)
-			return false
+		// Never log request payloads: they contain inputs.
+		s.log.Info("grpc", "method", info.FullMethod, "code", status.Code(err).String(), "dur", time.Since(start).Round(time.Millisecond))
+	}()
+	return handler(ctx, req)
+}
+
+func (s *Server) streamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	start := time.Now()
+	defer func() {
+		if v := recover(); v != nil {
+			s.log.Error("panic in stream rpc", "method", info.FullMethod, "panic", v)
+			err = status.Error(codes.Internal, "internal server error")
 		}
-		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
+		s.log.Info("grpc", "method", info.FullMethod, "code", status.Code(err).String(), "dur", time.Since(start).Round(time.Millisecond))
+	}()
+	return handler(srv, ss)
+}
+
+// ---- conversion and validation ----------------------------------------------
+
+func validateSessionRef(atespace, id string) (string, error) {
+	if _, err := normalizeAtespace(atespace); err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", status.Error(codes.InvalidArgument, "session_id is required")
+	}
+	if !isUUID(id) {
+		return "", status.Error(codes.InvalidArgument, "session_id must be a UUID")
+	}
+	return id, nil
+}
+
+func normalizeAtespace(atespace string) (string, error) {
+	if atespace == "" || atespace == defaultAtespace {
+		return defaultAtespace, nil
+	}
+	return "", status.Errorf(codes.InvalidArgument, "atespace %q is not supported (only %q is allowed)", atespace, defaultAtespace)
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
 		return false
 	}
-	if dec.More() {
-		writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
-		return false
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
 	}
 	return true
 }
 
-func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
+func permissionModeFromProto(m v1alpha1.PermissionMode) (string, error) {
+	switch m {
+	case v1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED:
+		return "", nil
+	case v1alpha1.PermissionMode_PERMISSION_MODE_ASK:
+		return string(harness.PermissionAsk), nil
+	case v1alpha1.PermissionMode_PERMISSION_MODE_ACCEPT_EDITS:
+		return string(harness.PermissionAcceptEdits), nil
+	case v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS:
+		return string(harness.PermissionBypass), nil
+	default:
+		return "", status.Errorf(codes.InvalidArgument, "invalid permission_mode %v", m)
+	}
+}
+
+func permissionModeToProto(m harness.PermissionMode) v1alpha1.PermissionMode {
+	switch m {
+	case harness.PermissionAsk:
+		return v1alpha1.PermissionMode_PERMISSION_MODE_ASK
+	case harness.PermissionAcceptEdits:
+		return v1alpha1.PermissionMode_PERMISSION_MODE_ACCEPT_EDITS
+	case harness.PermissionBypass:
+		return v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS
+	default:
+		return v1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED
+	}
+}
+
+func statusToProto(st string) v1alpha1.Status {
+	switch st {
+	case string(session.StatusIdle):
+		return v1alpha1.Status_STATUS_IDLE
+	case string(session.StatusRunning):
+		return v1alpha1.Status_STATUS_RUNNING
+	case string(session.ResultCompleted):
+		return v1alpha1.Status_STATUS_COMPLETED
+	case string(session.ResultFailed):
+		return v1alpha1.Status_STATUS_FAILED
+	case string(session.ResultCanceled):
+		return v1alpha1.Status_STATUS_CANCELED
+	case string(session.StatusClosed):
+		return v1alpha1.Status_STATUS_CLOSED
+	default:
+		return v1alpha1.Status_STATUS_UNSPECIFIED
+	}
+}
+
+func usageToProto(u *harness.Usage) *v1alpha1.Usage {
+	if u == nil || *u == (harness.Usage{}) {
+		return nil
+	}
+	return &v1alpha1.Usage{
+		InputTokens:  u.InputTokens,
+		OutputTokens: u.OutputTokens,
+		CachedTokens: u.CachedTokens,
+		TotalTokens:  u.TotalTokens,
+	}
+}
+
+func rawJSONToStruct(raw json.RawMessage) *structpb.Struct {
+	if len(raw) == 0 {
+		return nil
+	}
+	var st structpb.Struct
+	if err := st.UnmarshalJSON(raw); err != nil {
+		return nil
+	}
+	return &st
+}
+
+func sessionToProto(in session.Info) *v1alpha1.Session {
+	pb := &v1alpha1.Session{
+		Id:             in.ID,
+		Atespace:       defaultAtespace,
+		Status:         statusToProto(string(in.Status)),
+		PermissionMode: permissionModeToProto(in.PermissionMode),
+		CreateTime:     timestamppb.New(in.CreatedAt),
+		UpdateTime:     timestamppb.New(in.UpdatedAt),
+	}
+	for _, pp := range in.PendingPermissions {
+		pb.PendingPermissions = append(pb.PendingPermissions, &v1alpha1.PermissionRequest{
+			Id:         pp.RequestID,
+			Tool:       pp.Tool,
+			Title:      pp.Title,
+			Input:      rawJSONToStruct(pp.Input),
+			CreateTime: timestamppb.New(pp.CreatedAt),
+		})
+	}
+	return pb
+}
+
+func eventToProto(ev session.StreamEvent) (*v1alpha1.Event, bool) {
+	pb := &v1alpha1.Event{
+		Seq:  ev.Seq,
+		Time: timestamppb.New(ev.Time),
+	}
+	switch ev.Type {
+	case session.EventStatus:
+		pb.Type = &v1alpha1.Event_Status{Status: &v1alpha1.StatusEvent{
+			Status:     statusToProto(ev.Status),
+			Compaction: ev.Compaction,
+			Error:      ev.Error,
+			Usage:      usageToProto(ev.Usage),
+		}}
+	case session.EventInput:
+		pb.Type = &v1alpha1.Event_Input{Input: &v1alpha1.InputEvent{Text: ev.Text}}
+	case harness.EventText:
+		pb.Type = &v1alpha1.Event_Output{Output: &v1alpha1.OutputEvent{Text: ev.Text}}
+	case harness.EventThinking:
+		pb.Type = &v1alpha1.Event_Thinking{Thinking: &v1alpha1.ThinkingEvent{Text: ev.Text}}
+	case harness.EventToolUse:
+		pb.Type = &v1alpha1.Event_ToolUse{ToolUse: &v1alpha1.ToolUseEvent{Tool: ev.Tool, Text: ev.Text}}
+	case harness.EventToolDone:
+		pb.Type = &v1alpha1.Event_ToolResult{ToolResult: &v1alpha1.ToolResultEvent{Tool: ev.Tool}}
+	case harness.EventError:
+		pb.Type = &v1alpha1.Event_Error{Error: &v1alpha1.ErrorEvent{Text: ev.Text}}
+	case session.EventPermissionRequest:
+		pb.Type = &v1alpha1.Event_PermissionRequest{PermissionRequest: &v1alpha1.PermissionRequestEvent{
+			Request: &v1alpha1.PermissionRequest{
+				Id:         ev.RequestID,
+				Tool:       ev.Tool,
+				Title:      ev.Text,
+				Input:      rawJSONToStruct(ev.Input),
+				CreateTime: timestamppb.New(ev.Time),
+			},
+		}}
+	case session.EventPermissionResponse:
+		dec := v1alpha1.PermissionDecision_PERMISSION_DECISION_DENY
+		if ev.Status == "allowed" {
+			dec = v1alpha1.PermissionDecision_PERMISSION_DECISION_ALLOW
+		}
+		pb.Type = &v1alpha1.Event_PermissionResponse{PermissionResponse: &v1alpha1.PermissionResponseEvent{
+			Id:       ev.RequestID,
+			Tool:     ev.Tool,
+			Decision: dec,
+			Message:  ev.Text,
+		}}
+	default:
+		return nil, false
+	}
+	return pb, true
+}
+
+func (s *Server) grpcError(err error) error {
 	switch {
 	case errors.Is(err, session.ErrNotFound):
-		writeError(w, http.StatusNotFound, "not_found", "session not found")
+		return status.Error(codes.NotFound, "session not found")
 	case errors.Is(err, session.ErrNoPermission):
-		writeError(w, http.StatusNotFound, "not_found", err.Error())
-	case errors.Is(err, session.ErrBusy):
-		writeError(w, http.StatusConflict, "busy", err.Error())
-	case errors.Is(err, session.ErrClosed):
-		writeError(w, http.StatusGone, "closed", err.Error())
-	case errors.Is(err, session.ErrNotRunning):
-		writeError(w, http.StatusConflict, "not_running", err.Error())
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrNotRunning), errors.Is(err, session.ErrClosed):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, session.ErrConflict):
-		writeError(w, http.StatusConflict, "conflict", strings.TrimPrefix(err.Error(), "conflict: "))
+		return status.Error(codes.FailedPrecondition, strings.TrimPrefix(err.Error(), "conflict: "))
 	case errors.Is(err, session.ErrInvalid):
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return status.Error(codes.InvalidArgument, err.Error())
 	default:
 		s.log.Error("unexpected error", "err", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return status.Error(codes.Internal, "internal server error")
 	}
 }

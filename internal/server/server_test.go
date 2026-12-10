@@ -4,18 +4,22 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rakyll/uniharness/api/v1alpha1"
 	"github.com/rakyll/uniharness/internal/harness"
 	"github.com/rakyll/uniharness/internal/session"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 type echoHarness struct{}
@@ -26,26 +30,96 @@ func (echoHarness) Binary() (string, error) { return "/bin/echo", nil }
 func (echoHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
 	emit(harness.Event{Type: harness.EventSession, NativeID: "n1"})
 	emit(harness.Event{Type: harness.EventText, Text: req.Prompt})
+	emit(harness.Event{Type: harness.EventResult, Text: req.Prompt})
 	return harness.Result{NativeSessionID: "n1", Text: req.Prompt}, nil
 }
-
 func (echoHarness) Compact(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
-	return harness.Result{NativeSessionID: req.NativeSessionID}, nil
+	return harness.Result{
+		NativeSessionID: req.NativeSessionID,
+		Usage:           &harness.Usage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12},
+	}, nil
+}
+
+type blockingHarness struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (blockingHarness) Name() string            { return "block" }
+func (blockingHarness) DisplayName() string     { return "Block" }
+func (blockingHarness) Binary() (string, error) { return "/bin/true", nil }
+func (b blockingHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return harness.Result{NativeSessionID: "n1", Text: "done"}, nil
+	case <-ctx.Done():
+		return harness.Result{}, ctx.Err()
+	}
+}
+func (blockingHarness) Compact(context.Context, harness.Request, func(harness.Event)) (harness.Result, error) {
+	return harness.Result{}, nil
+}
+
+type askHarness struct{}
+
+func (askHarness) Name() string            { return "ask" }
+func (askHarness) DisplayName() string     { return "Ask" }
+func (askHarness) Binary() (string, error) { return "/bin/true", nil }
+func (askHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	dec := req.Approve(ctx, harness.PermissionRequest{
+		Tool:  "Bash",
+		Title: "echo hi",
+		Input: json.RawMessage(`{"command":"echo hi"}`),
+	})
+	if !dec.Allow {
+		return harness.Result{NativeSessionID: "n1", Text: "denied: " + dec.Message}, nil
+	}
+	emit(harness.Event{Type: harness.EventText, Text: "allowed"})
+	return harness.Result{NativeSessionID: "n1", Text: "allowed"}, nil
+}
+func (askHarness) Compact(context.Context, harness.Request, func(harness.Event)) (harness.Result, error) {
+	return harness.Result{}, nil
+}
+
+func newTestServerWithHarness(t *testing.T, h harness.Harness, cfg Config) (*httptest.Server, v1alpha1.AgentServiceClient, healthpb.HealthClient) {
+	t.Helper()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr, err := session.NewManager(session.Config{WorkDir: t.TempDir(), Logger: log}, harness.NewRegistry(h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agent = h.Name()
+	cfg.Logger = log
+	s, err := New(mgr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protos := new(http.Protocols)
+	protos.SetHTTP1(true)
+	protos.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(s)
+	ts.Config.Protocols = protos
+	ts.Start()
+
+	conn, err := grpc.NewClient(ts.Listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		ts.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		conn.Close()
+		mgr.Shutdown()
+		ts.Close()
+	})
+	return ts, v1alpha1.NewAgentServiceClient(conn), healthpb.NewHealthClient(conn)
 }
 
 func newTestServer(t *testing.T) *httptest.Server {
-	t.Helper()
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	mgr, err := session.NewManager(session.Config{WorkDir: t.TempDir(), Logger: log}, harness.NewRegistry(echoHarness{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := New(mgr, Config{Logger: log})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := httptest.NewServer(s)
-	t.Cleanup(func() { ts.Close(); mgr.Shutdown() })
+	ts, _, _ := newTestServerWithHarness(t, echoHarness{}, Config{})
 	return ts
 }
 
@@ -63,348 +137,483 @@ func do(t *testing.T, ts *httptest.Server, method, path, body string) (*http.Res
 	return resp, m
 }
 
-func TestNoAuthAndHeaders(t *testing.T) {
-	ts := newTestServer(t)
-	if r, m := do(t, ts, "GET", "/healthz", ""); r.StatusCode != 200 || m["version"] != Version || !filepath.IsAbs(fmt.Sprint(m["workdir"])) {
-		t.Fatalf("healthz = %d %v", r.StatusCode, m)
-	}
-	// No credentials are needed.
-	r, _ := do(t, ts, "GET", "/v1/agents", "")
-	if r.StatusCode != 200 {
-		t.Fatalf("no auth = %d", r.StatusCode)
-	}
-	// There is no endpoint that lists sessions.
-	if r, _ := do(t, ts, "GET", "/v1/sessions", ""); r.StatusCode != 405 {
-		t.Fatalf("GET /v1/sessions = %d, want 405", r.StatusCode)
-	}
-	if r.Header.Get("X-Content-Type-Options") != "nosniff" || r.Header.Get("Cache-Control") != "no-store" {
-		t.Fatal("missing security headers")
-	}
-	if r, m := do(t, ts, "PUT", "/v1/sessions", ""); r.StatusCode != 405 || m["error"] == nil {
-		t.Fatalf("PUT = %d %v, want 405 JSON error", r.StatusCode, m)
-	}
-	if r, m := do(t, ts, "GET", "/v1/nope", ""); r.StatusCode != 404 || m["error"] == nil {
-		t.Fatalf("unknown path = %d %v, want 404 JSON error", r.StatusCode, m)
-	}
-}
-
-func TestLocalOnly(t *testing.T) {
-	ts := newTestServer(t)
-	send := func(method, path, host, contentType, body string) int {
-		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
-		if host != "" {
-			req.Host = host
-		}
-		if contentType != "" {
-			req.Header.Set("Content-Type", contentType)
-		}
-		resp, err := http.DefaultClient.Do(req)
+func recvUntil(t *testing.T, stream grpc.ServerStreamingClient[v1alpha1.Event], stop func(*v1alpha1.Event) bool) []*v1alpha1.Event {
+	t.Helper()
+	var out []*v1alpha1.Event
+	for {
+		ev, err := stream.Recv()
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("stream.Recv after %d events: %v", len(out), err)
 		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
-	// DNS rebinding: the attacker's domain name shows up in Host.
-	for _, host := range []string{"evil.example", "localhost.evil.example", "evil.example:7777"} {
-		if code := send("GET", "/v1/agents", host, "", ""); code != 403 {
-			t.Errorf("Host %q = %d, want 403", host, code)
+		out = append(out, ev)
+		if stop(ev) {
+			return out
 		}
-	}
-	for _, host := range []string{"localhost:7777", "LOCALHOST", "127.0.0.1:7777", "[::1]:7777", "10.1.2.3"} {
-		if code := send("GET", "/v1/agents", host, "", ""); code != 200 {
-			t.Errorf("Host %q = %d, want 200", host, code)
-		}
-	}
-	// Cross-site form posts (no JSON content type) cannot start or cancel work.
-	body := `{"agent":"echo","input":"hi"}`
-	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"} {
-		if code := send("POST", "/v1/sessions", "", ct, body); code != 415 {
-			t.Errorf("Content-Type %q = %d, want 415", ct, code)
-		}
-	}
-	if code := send("POST", "/v1/sessions/x/cancel", "", "text/plain", ""); code != 415 {
-		t.Errorf("cancel without JSON content type = %d, want 415", code)
-	}
-	if code := send("POST", "/v1/sessions", "", "application/json; charset=utf-8", body); code != 200 {
-		t.Errorf("JSON with charset = %d, want 200", code)
 	}
 }
 
-func TestSessionFlow(t *testing.T) {
-	ts := newTestServer(t)
-
-	// The first input creates the session; without an id, a UUID is generated.
-	r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","input":"hello"}`)
-	if r.StatusCode != 200 || m["status"] != "completed" || m["output"] != "hello" {
-		t.Fatalf("first input = %d %v", r.StatusCode, m)
-	}
-	id, _ := m["session_id"].(string)
-	if len(id) != 36 || r.Header.Get("Location") != "/v1/sessions/"+id {
-		t.Fatalf("session_id = %q, Location = %q", id, r.Header.Get("Location"))
-	}
-	for _, k := range []string{"exec_id", "result", "prompt"} {
-		if _, ok := m[k]; ok {
-			t.Fatalf("response must not contain %q: %v", k, m)
-		}
-	}
-
-	// Follow-up inputs only need the session id...
-	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"input":"again"}`); r.StatusCode != 200 || m["output"] != "again" {
-		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
-	}
-	// ...may repeat matching configuration...
-	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"agent":"echo","permission_mode":"ask","input":"same"}`); r.StatusCode != 200 {
-		t.Fatalf("matching config = %d %v", r.StatusCode, m)
-	}
-	// ...but must not change it.
-	if r, m := do(t, ts, "POST", "/v1/sessions/"+id, `{"permission_mode":"accept_edits","input":"x"}`); r.StatusCode != 409 {
-		t.Fatalf("changed config = %d %v, want 409", r.StatusCode, m)
-	}
-
-	if r, _ := do(t, ts, "POST", "/v1/sessions/"+id, `{"prompt":"hi"}`); r.StatusCode != 400 {
-		t.Fatalf("legacy prompt field = %d, want 400", r.StatusCode)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	evReq, _ := http.NewRequestWithContext(ctx, "GET", ts.URL+"/v1/sessions/"+id+"/events", nil)
-	if resp, err := http.DefaultClient.Do(evReq); err != nil || resp.Header.Get("Content-Type") != "text/event-stream" {
-		t.Fatalf("events route: %v", err)
-	} else {
-		resp.Body.Close()
-	}
-
-	_, m = do(t, ts, "GET", "/v1/sessions/"+id, "")
-	lr, _ := m["last_result"].(map[string]any)
-	if m["status"] != "idle" || m["id"] != id || lr == nil || lr["input"] != "same" {
-		t.Fatalf("session = %v", m)
-	}
-
-	// Invalid first inputs create nothing.
-	for i, body := range []string{
-		`{"input":"no harness"}`,
-		`{"agent":"echo","input":"   "}`,
-		`{"agent":"echo","workdir":"/tmp","input":"x"}`, // workdir is a server setting
-		`{"agent":"echo","bogus":1,"input":"x"}`,
-		`{"agent":"echo","input":"x","mode":"wait"}`,
-	} {
-		path := fmt.Sprintf("/v1/sessions/invalid-%d", i)
-		if r, m := do(t, ts, "POST", path, body); r.StatusCode != 400 {
-			t.Errorf("%s = %d %v, want 400", body, r.StatusCode, m)
-		}
-		if r, _ := do(t, ts, "GET", path, ""); r.StatusCode != 404 {
-			t.Errorf("%s created a session", body)
-		}
-	}
-
-	if r, _ = do(t, ts, "DELETE", "/v1/sessions/"+id, ""); r.StatusCode != 204 {
-		t.Fatalf("delete = %d", r.StatusCode)
-	}
-	if r, _ = do(t, ts, "GET", "/v1/sessions/"+id, ""); r.StatusCode != 404 {
-		t.Fatalf("get deleted = %d", r.StatusCode)
-	}
-}
-
-func TestStreamInput(t *testing.T) {
-	ts := newTestServer(t)
+func TestSendGetStreamAndDelete(t *testing.T) {
+	_, client, _ := newTestServerWithHarness(t, echoHarness{}, Config{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	// Streaming the first input of a new session; its id comes back in Location.
-	req, _ := http.NewRequestWithContext(ctx, "POST", ts.URL+"/v1/sessions", strings.NewReader(`{"agent":"echo","input":"hi","mode":"stream"}`))
-	req.Header.Set("Content-Type", "application/json")
+
+	sess, err := client.Send(ctx, &v1alpha1.SendRequest{
+		Input:          &v1alpha1.InputEvent{Text: "hello"},
+		PermissionMode: v1alpha1.PermissionMode_PERMISSION_MODE_ACCEPT_EDITS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isUUID(sess.GetId()) {
+		t.Fatalf("id = %q, want UUID", sess.GetId())
+	}
+	if sess.GetAtespace() != "default" {
+		t.Fatalf("atespace = %q, want default", sess.GetAtespace())
+	}
+	if sess.GetStatus() != v1alpha1.Status_STATUS_RUNNING {
+		t.Fatalf("status = %v, want STATUS_RUNNING", sess.GetStatus())
+	}
+	if sess.GetPermissionMode() != v1alpha1.PermissionMode_PERMISSION_MODE_ACCEPT_EDITS {
+		t.Fatalf("permission_mode = %v, want ACCEPT_EDITS", sess.GetPermissionMode())
+	}
+
+	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: sess.GetId()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	if len(evs) != 5 {
+		t.Fatalf("got %d events (%v), want 5", len(evs), evs)
+	}
+	for i, ev := range evs {
+		if ev.GetSeq() != int64(i+1) {
+			t.Fatalf("event %d seq = %d, want %d", i, ev.GetSeq(), i+1)
+		}
+	}
+	if evs[0].GetStatus().GetStatus() != v1alpha1.Status_STATUS_RUNNING {
+		t.Errorf("evs[0] = %v, want STATUS_RUNNING", evs[0])
+	}
+	if evs[1].GetInput().GetText() != "hello" {
+		t.Errorf("evs[1] = %v, want input hello", evs[1])
+	}
+	if evs[2].GetOutput().GetText() != "hello" {
+		t.Errorf("evs[2] = %v, want output hello", evs[2])
+	}
+	if evs[3].GetStatus().GetStatus() != v1alpha1.Status_STATUS_COMPLETED {
+		t.Errorf("evs[3] = %v, want STATUS_COMPLETED", evs[3])
+	}
+
+	// Resume strictly after seq 3.
+	resumed, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: sess.GetId(), SinceSeq: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := recvUntil(t, resumed, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	if len(tail) != 2 || tail[0].GetSeq() != 4 || tail[1].GetSeq() != 5 {
+		t.Fatalf("tail = %v, want seq 4 and 5", tail)
+	}
+
+	got, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: sess.GetId()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.GetStatus() != v1alpha1.Status_STATUS_IDLE {
+		t.Fatalf("status = %v, want STATUS_IDLE", got.GetStatus())
+	}
+
+	if _, err := client.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{SessionId: sess.GetId()}); err != nil {
+		t.Fatal(err)
+	}
+	closed := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_CLOSED
+	})
+	if closed[len(closed)-1].GetSeq() != 6 {
+		t.Fatalf("closed seq = %d, want 6", closed[len(closed)-1].GetSeq())
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("after STATUS_CLOSED recv = %v, want EOF", err)
+	}
+	if _, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: sess.GetId()}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetSession after delete = %v, want NotFound", err)
+	}
+}
+
+func TestClientUUIDAndValidation(t *testing.T) {
+	_, client, _ := newTestServerWithHarness(t, echoHarness{}, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const id = "5f0c9d4e-2b1a-4c3d-9e8f-0a1b2c3d4e5f"
+	sess, err := client.Send(ctx, &v1alpha1.SendRequest{
+		Atespace:  "default",
+		SessionId: id,
+		Input:     &v1alpha1.InputEvent{Text: "hi"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.GetId() != id || sess.GetPermissionMode() != v1alpha1.PermissionMode_PERMISSION_MODE_ASK {
+		t.Fatalf("sess = %v", sess)
+	}
+
+	// Wait for idle before checking mismatched permission_mode.
+	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+
+	for name, call := range map[string]func() error{
+		"non-uuid": func() error {
+			_, err := client.Send(ctx, &v1alpha1.SendRequest{SessionId: "not-a-uuid", Input: &v1alpha1.InputEvent{Text: "hi"}})
+			return err
+		},
+		"other-atespace": func() error {
+			_, err := client.Send(ctx, &v1alpha1.SendRequest{Atespace: "other", Input: &v1alpha1.InputEvent{Text: "hi"}})
+			return err
+		},
+		"missing-input": func() error {
+			_, err := client.Send(ctx, &v1alpha1.SendRequest{})
+			return err
+		},
+		"blank-input": func() error {
+			_, err := client.Send(ctx, &v1alpha1.SendRequest{Input: &v1alpha1.InputEvent{Text: "  "}})
+			return err
+		},
+		"negative-since": func() error {
+			s, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: id, SinceSeq: -1})
+			if err != nil {
+				return err
+			}
+			_, err = s.Recv()
+			return err
+		},
+	} {
+		if err := call(); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: got %v, want InvalidArgument", name, err)
+		}
+	}
+
+	_, err = client.Send(ctx, &v1alpha1.SendRequest{
+		SessionId:      id,
+		Input:          &v1alpha1.InputEvent{Text: "again"},
+		PermissionMode: v1alpha1.PermissionMode_PERMISSION_MODE_ACCEPT_EDITS,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("mismatched permission_mode = %v, want FailedPrecondition", err)
+	}
+}
+
+func TestPermissionFlow(t *testing.T) {
+	_, client, _ := newTestServerWithHarness(t, askHarness{}, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := client.Send(ctx, &v1alpha1.SendRequest{Input: &v1alpha1.InputEvent{Text: "run it"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: sess.GetId()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetPermissionRequest() != nil
+	})
+	pr := evs[len(evs)-1].GetPermissionRequest().GetRequest()
+	if pr.GetTool() != "Bash" || pr.GetInput().AsMap()["command"] != "echo hi" {
+		t.Fatalf("permission request = %v", pr)
+	}
+
+	got, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: sess.GetId()})
+	if err != nil || len(got.GetPendingPermissions()) != 1 || got.GetPendingPermissions()[0].GetId() != pr.GetId() {
+		t.Fatalf("pending permissions = %v, err = %v", got.GetPendingPermissions(), err)
+	}
+
+	if _, err := client.AnswerPermission(ctx, &v1alpha1.AnswerPermissionRequest{SessionId: sess.GetId(), Id: pr.GetId()}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unspecified decision = %v, want InvalidArgument", err)
+	}
+	if _, err := client.AnswerPermission(ctx, &v1alpha1.AnswerPermissionRequest{
+		SessionId: sess.GetId(),
+		Id:        "missing",
+		Decision:  v1alpha1.PermissionDecision_PERMISSION_DECISION_ALLOW,
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("unknown permission id = %v, want NotFound", err)
+	}
+	if _, err := client.AnswerPermission(ctx, &v1alpha1.AnswerPermissionRequest{
+		SessionId: sess.GetId(),
+		Id:        pr.GetId(),
+		Decision:  v1alpha1.PermissionDecision_PERMISSION_DECISION_ALLOW,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rest := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	if rest[0].GetPermissionResponse().GetDecision() != v1alpha1.PermissionDecision_PERMISSION_DECISION_ALLOW {
+		t.Fatalf("expected permission response ALLOW, got %v", rest[0])
+	}
+	if rest[1].GetOutput().GetText() != "allowed" {
+		t.Fatalf("expected output allowed, got %v", rest[1])
+	}
+}
+
+func TestBusyAndCancel(t *testing.T) {
+	bh := blockingHarness{started: make(chan struct{}, 1), release: make(chan struct{})}
+	defer close(bh.release)
+	_, client, _ := newTestServerWithHarness(t, bh, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := client.Send(ctx, &v1alpha1.SendRequest{Input: &v1alpha1.InputEvent{Text: "work"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-bh.started
+
+	if _, err := client.Send(ctx, &v1alpha1.SendRequest{
+		SessionId: sess.GetId(),
+		Input:     &v1alpha1.InputEvent{Text: "second"},
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("busy send = %v, want FailedPrecondition", err)
+	}
+
+	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: sess.GetId()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Cancel(ctx, &v1alpha1.CancelRequest{SessionId: sess.GetId()}); err != nil {
+		t.Fatal(err)
+	}
+	evs := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	foundCanceled := false
+	for _, ev := range evs {
+		if ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_CANCELED {
+			foundCanceled = true
+		}
+	}
+	if !foundCanceled {
+		t.Fatalf("expected STATUS_CANCELED in %v", evs)
+	}
+
+	if _, err := client.Cancel(ctx, &v1alpha1.CancelRequest{SessionId: sess.GetId()}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("idle cancel = %v, want FailedPrecondition", err)
+	}
+}
+
+func TestCompactSession(t *testing.T) {
+	_, client, _ := newTestServerWithHarness(t, echoHarness{}, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := client.Send(ctx, &v1alpha1.SendRequest{Input: &v1alpha1.InputEvent{Text: "hello"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: sess.GetId()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+
+	resp, err := client.CompactSession(ctx, &v1alpha1.CompactSessionRequest{SessionId: sess.GetId()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetStatus() != v1alpha1.Status_STATUS_COMPLETED || resp.GetUsage().GetTotalTokens() != 12 {
+		t.Fatalf("compaction = %v", resp)
+	}
+	evs := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	for _, ev := range evs {
+		if ev.GetInput() != nil {
+			t.Fatalf("compaction emitted unexpected input event: %v", ev)
+		}
+	}
+	if !evs[0].GetStatus().GetCompaction() {
+		t.Fatalf("expected compaction=true on running event, got %v", evs[0])
+	}
+}
+
+func TestGRPCHealthAndOldRoutesRemoved(t *testing.T) {
+	ts, _, hc := newTestServerWithHarness(t, echoHarness{}, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, svc := range []string{"", v1alpha1.AgentService_ServiceDesc.ServiceName} {
+		resp, err := hc.Check(ctx, &healthpb.HealthCheckRequest{Service: svc})
+		if err != nil || resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+			t.Fatalf("health(%q) = %v, %v", svc, resp, err)
+		}
+	}
+	for _, path := range []string{"/healthz", "/v1/agents", "/v1/sessions"} {
+		resp, _ := do(t, ts, http.MethodGet, path, "")
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, resp.StatusCode)
+		}
+	}
+}
+
+func TestUIBridgeAndLocalOnly(t *testing.T) {
+	ts := newTestServer(t)
+
+	// Foreign Host rejected.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/ui/api/meta", nil)
+	req.Host = "evil.example"
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
-		t.Fatalf("content-type = %q", ct)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("foreign host = %d, want 403", resp.StatusCode)
 	}
-	if !strings.HasPrefix(resp.Header.Get("Location"), "/v1/sessions/") {
-		t.Fatalf("Location = %q", resp.Header.Get("Location"))
-	}
-	var events []string
-	var last string
-	sc := bufio.NewScanner(resp.Body)
-	for sc.Scan() {
-		if e, ok := strings.CutPrefix(sc.Text(), "event: "); ok {
-			events = append(events, e)
-		}
-		if d, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
-			last = d
-		}
-	}
-	if !strings.Contains(last, `"status":"completed"`) {
-		t.Fatalf("final status event = %s", last)
-	}
-	want := "status,text,status"
-	if got := strings.Join(events, ","); got != want {
-		t.Fatalf("events = %s, want %s", got, want)
-	}
-}
 
-func TestClientSessionID(t *testing.T) {
-	ts := newTestServer(t)
-	// The first input to an unknown id creates the session with that id.
-	r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"agent":"echo","input":"hi"}`)
-	if r.StatusCode != 200 || m["session_id"] != "build-42" || r.Header.Get("Location") != "/v1/sessions/build-42" {
-		t.Fatalf("first input with id = %d %v", r.StatusCode, m)
-	}
-	if r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"input":"again"}`); r.StatusCode != 200 || m["session_id"] != "build-42" {
-		t.Fatalf("follow-up = %d %v", r.StatusCode, m)
-	}
-	// Switching to an agent the server does not offer is rejected.
-	if r, m := do(t, ts, "POST", "/v1/sessions/build-42", `{"agent":"claude","input":"x"}`); r.StatusCode != 400 ||
-		m["error"].(map[string]any)["message"] != `invalid request: unknown agent "claude"` {
-		t.Fatalf("switching to an unknown agent = %d %v, want 400", r.StatusCode, m)
-	}
-	// The session is untouched and still answers with its original harness.
-	if _, m := do(t, ts, "GET", "/v1/sessions/build-42", ""); m["agent"] != "echo" {
-		t.Fatalf("agent changed: %v", m)
-	}
-	if r, m := do(t, ts, "POST", "/v1/sessions/unknown", `{"input":"x"}`); r.StatusCode != 400 {
-		t.Fatalf("unknown id without harness = %d %v, want 400", r.StatusCode, m)
-	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions/..bad", `{"agent":"echo","input":"x"}`); r.StatusCode != 400 {
-		t.Fatalf("invalid id = %d", r.StatusCode)
-	}
-}
-
-func TestBackgroundMode(t *testing.T) {
-	ts := newTestServer(t)
-	r, m := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","input":"bg","mode":"background"}`)
-	if r.StatusCode != 202 || m["status"] != "running" || m["session_id"] == "" {
-		t.Fatalf("background = %d %v", r.StatusCode, m)
-	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","input":"x","mode":"async"}`); r.StatusCode != 400 {
-		t.Fatalf("old async mode = %d, want 400", r.StatusCode)
-	}
-}
-
-type askingHarness struct{}
-
-func (askingHarness) Name() string            { return "asker" }
-func (askingHarness) DisplayName() string     { return "Asker" }
-func (askingHarness) Binary() (string, error) { return "/bin/true", nil }
-func (askingHarness) Compact(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
-	return harness.Result{NativeSessionID: req.NativeSessionID}, nil
-}
-func (askingHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
-	d := req.Approve(ctx, harness.PermissionRequest{Tool: "Bash", Title: "make deploy", Input: json.RawMessage(`{"command":"make deploy"}`)})
-	if d.Allow {
-		return harness.Result{Text: "deployed"}, nil
-	}
-	return harness.Result{Text: "skipped: " + d.Message}, nil
-}
-
-func TestPermissionAPI(t *testing.T) {
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	mgr, err := session.NewManager(session.Config{WorkDir: t.TempDir(), Logger: log},
-		harness.NewRegistry(askingHarness{}))
+	// Non-JSON POST rejected.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/ui/api/send", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "text/plain")
+	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, _ := New(mgr, Config{Logger: log})
-	ts := httptest.NewServer(srv)
-	t.Cleanup(func() { ts.Close(); mgr.Shutdown() })
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain POST = %d, want 415", resp.StatusCode)
+	}
 
-	r, m := do(t, ts, "POST", "/v1/sessions/deploy", `{"agent":"asker","permission_mode":"ask","input":"deploy it","mode":"background"}`)
-	if r.StatusCode != 202 {
-		t.Fatalf("background input = %d %v", r.StatusCode, m)
+	resp, meta := do(t, ts, http.MethodGet, "/ui/api/meta", "")
+	agents, _ := meta["agents"].([]any)
+	if resp.StatusCode != http.StatusOK || meta["default_agent"] != "echo" || len(agents) != 1 {
+		t.Fatalf("meta = %d %v", resp.StatusCode, meta)
 	}
-	var pending map[string]any
-	for i := 0; i < 500 && pending == nil; i++ {
-		_, m = do(t, ts, "GET", "/v1/sessions/deploy", "")
-		if pp, _ := m["pending_permissions"].([]any); len(pp) == 1 {
-			pending = pp[0].(map[string]any)
-		}
-		time.Sleep(10 * time.Millisecond)
+	first, _ := agents[0].(map[string]any)
+	if first["name"] != "echo" || first["available"] != true {
+		t.Fatalf("agents[0] = %v", first)
 	}
-	if pending == nil || pending["tool"] != "Bash" || pending["title"] != "make deploy" {
-		t.Fatalf("pending = %v", pending)
-	}
-	id := pending["id"].(string)
 
-	for _, bad := range []string{
-		`{"id":"` + id + `","decision":"maybe"}`,
-		`{"decision":"allow"}`,
-	} {
-		if r, _ := do(t, ts, "POST", "/v1/sessions/deploy/permission", bad); r.StatusCode != 400 {
-			t.Errorf("%s = %d, want 400", bad, r.StatusCode)
+	resp, sess := do(t, ts, http.MethodPost, "/ui/api/send", `{"input":{"text":"ping"},"permission_mode":"PERMISSION_MODE_ACCEPT_EDITS"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("send = %d %v", resp.StatusCode, sess)
+	}
+	id, _ := sess["id"].(string)
+	if !isUUID(id) {
+		t.Fatalf("id = %q, want UUID", id)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/ui/api/sessions/"+id+"/events?since=0", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if !strings.HasPrefix(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("content-type = %q", sseResp.Header.Get("Content-Type"))
+	}
+	scanner := bufio.NewScanner(sseResp.Body)
+	sawOutput := false
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
 		}
-	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"id":"nope","decision":"allow"}`); r.StatusCode != 404 {
-		t.Fatalf("unknown request = %d", r.StatusCode)
-	}
-	if r, m := do(t, ts, "POST", "/v1/sessions/deploy/permission", `{"id":"`+id+`","decision":"allow"}`); r.StatusCode != 200 || m["decision"] != "allow" {
-		t.Fatalf("answer = %d %v", r.StatusCode, m)
-	}
-	for i := 0; i < 500; i++ {
-		_, m = do(t, ts, "GET", "/v1/sessions/deploy", "")
-		if m["status"] == "idle" {
+		if strings.Contains(line, `"output"`) && strings.Contains(line, `"ping"`) {
+			sawOutput = true
+		}
+		if strings.Contains(line, `"STATUS_IDLE"`) {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if lr, _ := m["last_result"].(map[string]any); lr == nil || lr["output"] != "deployed" {
-		t.Fatalf("session = %v", m)
+	if !sawOutput {
+		t.Fatal("did not observe output event in SSE stream")
+	}
+
+	resp, _ = do(t, ts, http.MethodDelete, "/ui/api/sessions/"+id, "")
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete = %d, want 204", resp.StatusCode)
 	}
 }
 
-func TestSessionEnvAPI(t *testing.T) {
-	ts := newTestServer(t)
-	r, m := do(t, ts, "POST", "/v1/sessions/withenv", `{"agent":"echo","env":{"OPENAI_API_KEY":"sk-very-secret","REGION":"us"},"input":"hi"}`)
-	if r.StatusCode != 200 {
-		t.Fatalf("first input with env = %d %v", r.StatusCode, m)
-	}
-	req, _ := http.NewRequest("GET", ts.URL+"/v1/sessions/withenv", nil)
-	resp, err := http.DefaultClient.Do(req)
+type namedEchoHarness struct{ name string }
+
+func (h namedEchoHarness) Name() string            { return h.name }
+func (h namedEchoHarness) DisplayName() string     { return strings.ToUpper(h.name) }
+func (h namedEchoHarness) Binary() (string, error) { return "/bin/echo", nil }
+func (h namedEchoHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	emit(harness.Event{Type: harness.EventText, Text: h.name + ":" + req.Prompt})
+	return harness.Result{NativeSessionID: h.name + "-1", Text: h.name + ":" + req.Prompt}, nil
+}
+func (h namedEchoHarness) Compact(context.Context, harness.Request, func(harness.Event)) (harness.Result, error) {
+	return harness.Result{}, nil
+}
+
+func TestUIBridgeListsAndSelectsAgents(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := harness.NewRegistry(namedEchoHarness{"agy"}, namedEchoHarness{"claude"}, namedEchoHarness{"codex"})
+	mgr, err := session.NewManager(session.Config{WorkDir: t.TempDir(), Logger: log}, reg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if strings.Contains(string(body), "sk-very-secret") {
-		t.Fatalf("env value leaked in session: %s", body)
+	s, err := New(mgr, Config{Agent: "agy", Logger: log})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), `"OPENAI_API_KEY"`) {
-		t.Fatalf("env names missing: %s", body)
+	protos := new(http.Protocols)
+	protos.SetHTTP1(true)
+	protos.SetUnencryptedHTTP2(true)
+	ts := httptest.NewUnstartedServer(s)
+	ts.Config.Protocols = protos
+	ts.Start()
+	conn, err := grpc.NewClient(ts.Listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		ts.Close()
+		t.Fatal(err)
 	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","env":{"LD_PRELOAD":"/x.so"},"input":"hi"}`); r.StatusCode != 400 {
-		t.Fatalf("blocked env = %d", r.StatusCode)
-	}
-}
+	t.Cleanup(func() { conn.Close(); mgr.Shutdown(); ts.Close() })
 
-func TestDefaultPermissionModeIsAsk(t *testing.T) {
-	ts := newTestServer(t)
-	if r, m := do(t, ts, "POST", "/v1/sessions/asked", `{"agent":"echo","input":"hi"}`); r.StatusCode != 200 {
-		t.Fatalf("first input = %d %v", r.StatusCode, m)
+	resp, meta := do(t, ts, http.MethodGet, "/ui/api/meta", "")
+	agents, _ := meta["agents"].([]any)
+	if resp.StatusCode != http.StatusOK || meta["default_agent"] != "agy" || len(agents) != 3 {
+		t.Fatalf("meta = %d %v", resp.StatusCode, meta)
 	}
-	if _, m := do(t, ts, "GET", "/v1/sessions/asked", ""); m["permission_mode"] != "ask" {
-		t.Fatalf("permission_mode = %v, want ask", m["permission_mode"])
-	}
-	if r, _ := do(t, ts, "POST", "/v1/sessions", `{"agent":"echo","permission_mode":"plan","input":"hi"}`); r.StatusCode != 400 {
-		t.Fatalf("plan mode = %d, want 400", r.StatusCode)
-	}
-}
 
-func TestCompactions(t *testing.T) {
-	ts := newTestServer(t)
-	if r, m := do(t, ts, "POST", "/v1/sessions/nope/compactions", ""); r.StatusCode != 404 {
-		t.Fatalf("unknown session = %d %v", r.StatusCode, m)
+	resp, sess := do(t, ts, http.MethodPost, "/ui/api/send", `{"agent":"claude","input":{"text":"hi"}}`)
+	if resp.StatusCode != http.StatusOK || sess["agent"] != "claude" {
+		t.Fatalf("ui send = %d %v", resp.StatusCode, sess)
 	}
-	if r, m := do(t, ts, "POST", "/v1/sessions/c1", `{"agent":"echo","input":"hi"}`); r.StatusCode != 200 {
-		t.Fatalf("input = %d %v", r.StatusCode, m)
+	id, _ := sess["id"].(string)
+
+	// Wait until idle, then verify a gRPC follow-up stays on claude.
+	client := v1alpha1.NewAgentServiceClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{SessionId: id})
+	if err != nil {
+		t.Fatal(err)
 	}
-	r, m := do(t, ts, "POST", "/v1/sessions/c1/compactions", "")
-	if r.StatusCode != 200 || m["status"] != "completed" || m["session_id"] != "c1" || m["finished_at"] == nil {
-		t.Fatalf("compaction = %d %v", r.StatusCode, m)
+	recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	if _, err := client.Send(ctx, &v1alpha1.SendRequest{SessionId: id, Input: &v1alpha1.InputEvent{Text: "next"}}); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := m["input"]; ok {
-		t.Fatalf("compaction has an input: %v", m)
-	}
-	_, info := do(t, ts, "GET", "/v1/sessions/c1", "")
-	if last, _ := info["last_result"].(map[string]any); info["status"] != "idle" || last["input"] != "hi" {
-		t.Fatalf("session after a compaction = %v", info)
+	evs := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	if evs[2].GetOutput().GetText() != "claude:next" {
+		t.Fatalf("follow-up output = %q, want claude:next", evs[2].GetOutput().GetText())
 	}
 }

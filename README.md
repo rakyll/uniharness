@@ -1,7 +1,9 @@
 # uniharness
 
-uniharness is a server that runs coding agents behind one HTTP API. It supports
-Antigravity, Claude Code and Codex.
+uniharness is a server that exposes a coding agent behind the
+`ax.v1alpha1.AgentService` gRPC API (defined in
+[`api/v1alpha1/agent_service.proto`](api/v1alpha1/agent_service.proto)). It
+supports Antigravity, Claude Code and Codex.
 
 ## Install
 
@@ -9,73 +11,71 @@ Antigravity, Claude Code and Codex.
 go install github.com/rakyll/uniharness/cmd/uniharness@latest
 ```
 
-The agent CLIs (`agy`, `claude`, `codex`) must be installed and logged in.
+The chosen agent CLI (`agy`, `claude` or `codex`) must be installed and logged
+in.
 
 ## Run
 
 ```sh
-uniharness -workdir ~/my-code
+uniharness -agent claude -workdir ~/my-code
 ```
 
-uniharness listens on `127.0.0.1:7777`. Agents work in `-workdir`.
+uniharness listens on `127.0.0.1:7777` (h2c when TLS is unset; pass `-tls-cert`
+and `-tls-key` for TLS). Without `-agent`, it picks the first installed CLI in
+order (`agy`, `claude`, `codex`).
 
-Open http://127.0.0.1:7777/ui/ for a web UI: start sessions, chat with
-agents, watch their activity and approve permission requests.
+Open http://127.0.0.1:7777/ui/ for an embedded web UI backed by a private
+`/ui/api/` HTTP/SSE bridge (disable with `-disallow-ui`).
 
 ## Use
 
 ```sh
-# Send an input. The first input creates a session:
-curl --json '{"agent":"claude","input":"Summarize this repo"}' localhost:7777/v1/sessions
-# {"session_id":"5f0c9d4e-…","status":"completed","input":"Summarize this repo","output":"…"}
+# Send an input. The first input creates a session and returns immediately:
+grpcurl -plaintext -import-path api/v1alpha1 -proto agent_service.proto \
+  -d '{"input":{"text":"Summarize this repo"},"permission_mode":"PERMISSION_MODE_ACCEPT_EDITS"}' \
+  127.0.0.1:7777 ax.v1alpha1.AgentService/Send
 
-# Continue the conversation with the session id:
-curl --json '{"input":"Now add tests"}' localhost:7777/v1/sessions/5f0c9d4e-…
-
-# You can also choose the session id yourself:
-curl --json '{"agent":"codex","input":"Fix the build"}' localhost:7777/v1/sessions/my-session
+# Stream events from that session:
+grpcurl -plaintext -import-path api/v1alpha1 -proto agent_service.proto \
+  -d '{"session_id":"5f0c9d4e-…"}' \
+  127.0.0.1:7777 ax.v1alpha1.AgentService/StreamEvents
 ```
 
-## API
+## RPCs
 
-| Method | Path | |
-|---|---|---|
-| `POST` | `/v1/sessions` | Send the first input of a new session |
-| `POST` | `/v1/sessions/{id}` | Send an input (creates session `{id}` if it doesn't exist) |
-| `GET` | `/v1/sessions/{id}` | Get a session |
-| `GET` | `/v1/sessions/{id}/events` | Stream the session's events (SSE) |
-| `POST` | `/v1/sessions/{id}/cancel` | Cancel the current input |
-| `POST` | `/v1/sessions/{id}/permission` | Answer a permission request |
-| `DELETE` | `/v1/sessions/{id}` | Close the session |
-| `GET` | `/v1/agents` | List agents and what they support |
+| RPC | Description |
+|---|---|
+| `Send` | Send an input to a session, creating it if needed |
+| `GetSession` | Get a session's current state |
+| `StreamEvents` | Replay retained events after `since_seq` and follow live events |
+| `Cancel` | Cancel the running input or compaction |
+| `AnswerPermission` | Allow or deny a pending permission request |
+| `CompactSession` | Compact the agent's conversation |
+| `DeleteSession` | Close and remove the session |
 
-See [SPEC.md](SPEC.md) for request fields, events, permissions and errors.
+Standard gRPC health checking (`grpc.health.v1.Health`) is also registered.
+See [SPEC.md](SPEC.md) for server behavior, limits and agent details.
 
 ## Flags
 
-| Flag | Default | |
+| Flag | Default | Description |
 |---|---|---|
 | `-addr` | `127.0.0.1:7777` | Listen address |
-| `-workdir` | current directory | Directory the agents work in |
-| `-allow-agents` | all agents | Agents sessions may use, comma-separated, e.g. `claude,codex` |
-| `-allow-bypass` | `false` | Allow `permission_mode: bypass` |
-| `-allow-mcp-stdio` | `false` | Allow stdio MCP servers |
-| `-input-timeout` | `30m` | Maximum time for one input |
+| `-agent` | first installed | Default agent for gRPC sessions: `agy`, `claude` or `codex` |
+| `-workdir` | current directory | Directory the agent works in |
+| `-allow-bypass` | `false` | Allow `PERMISSION_MODE_BYPASS` |
+| `-input-timeout` | `30m` | Maximum time for one input or compaction |
 | `-config-dir` | `~/.uniharness` | Where uniharness keeps its files, such as sessions (`none` keeps them in memory) |
 | `-agent-idle-timeout` | `10m` | Stop a session's agent process after it has been idle this long |
-| `-disallow-ui` | `false` | Do not serve the web UI |
-| `-tls-cert`, `-tls-key` | | Serve HTTPS |
+| `-disallow-ui` | `false` | Do not serve the web UI under `/ui/` |
+| `-tls-cert`, `-tls-key` | | Serve TLS |
 | `-agy-bin`, `-claude-bin`, `-codex-bin` | from `PATH` | Agent binaries |
 
 ## Security
 
 The API has no authentication. Anyone who can reach it can run agents on your
-machine, so keep it on `127.0.0.1`. uniharness rejects requests from web pages.
-
-## Demo
-
-[`scripts/demo.sh`](scripts/demo.sh) starts uniharness and walks through every
-feature with an installed agent.
+machine, so keep it on `127.0.0.1`. The embedded web UI bridge enforces local
+`Host` headers and `Content-Type: application/json` on `POST` requests.
 
 ## License
 

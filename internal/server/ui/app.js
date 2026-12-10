@@ -1,40 +1,38 @@
 "use strict";
 
-// uniharness web UI: a minimal chat that can show what happens inside a session.
-// Every turn carries its timings and token usage and expands into the
-// events behind it; the inspector shows the session's configuration, the
-// per-input timings and the full event log, including the agent's raw
-// output. Talks to the uniharness API on the same origin. All content is
-// rendered with textContent; nothing is ever inserted as HTML.
+// uniharness web UI: a minimal chat and inspector backed by the private
+// /ui/api/ bridge to ax.v1alpha1.AgentService on the same origin. All content
+// is rendered with textContent; nothing is ever inserted as HTML.
 
 const $ = (id) => document.getElementById(id);
 
 const EVENT_TYPES = [
-  "status", "text", "thinking", "tool_use", "tool_result", "usage",
-  "result", "error", "permission_request", "permission_response",
+  "status", "input", "output", "thinking", "tool_use", "tool_result",
+  "error", "permission_request", "permission_response",
 ];
-const GROUPABLE = new Set(["text", "thinking"]);
-const STORAGE_KEY = "uniharness.sessions.v2";   // [{id, agent, title}] in localStorage
-const INSPECTOR_KEY = "uniharness.inspector.open";   // "1" open, "0" closed, unset: default
-const CURRENT_KEY = "uniharness.current";       // open session id, per tab
-const AGENT_KEY = "uniharness.agent";           // agent last picked in the composer
+const GROUPABLE = new Set(["output", "thinking"]);
+const STORAGE_KEY = "uniharness.sessions.v2";     // [{id, title}] in localStorage
+const INSPECTOR_KEY = "uniharness.inspector.open"; // "1" open, "0" closed, unset: default
+const CURRENT_KEY = "uniharness.current";          // open session id, per tab
+const AGENT_KEY = "uniharness.agent";              // agent last picked in the composer
 
 const state = {
-  agents: {},              // name -> /v1/agents entry
-  permissionChoice: "ask",
-  id: null,                // open session id, or null for a new session
-  info: null,              // last GET /v1/sessions/{id}
-  status: null,
+  meta: null,              // GET /ui/api/meta
+  agents: {},              // name -> agent entry from meta.agents
+  permissionChoice: "PERMISSION_MODE_ASK",
+  id: null,                // open session UUID, or null for a new session
+  info: null,              // last GET /ui/api/sessions/{id}
+  status: null,            // "idle" | "running" | "closed"
   es: null,
   lastSeq: 0,
-  events: [],              // every event of the open session, raw included
-  turns: [],               // one per input, see startTurn
+  events: [],              // normalized entries holding the raw protojson event
+  turns: [],               // one per input, see trackTurn
   agentMsg: null,          // agent message being streamed
   thinking: null,          // thinking block being streamed
   tool: null,              // last tool call, until its result arrives
   turnAgent: null,         // agent of the latest input, to mark switches
   permissions: new Map(),  // permission id -> card
-  queues: new Map(),       // session id -> requests waiting for the session to be idle
+  queues: new Map(),       // session id -> SendRequest bodies waiting for idle
   flushing: false,         // a queued request is being sent
   list: { last: null },    // inspector event list (incrementally grouped)
   typeFilter: "",          // event type picked in the inspector; "" shows all
@@ -75,7 +73,23 @@ function showError(err) {
 }
 
 function sessionPath(id) {
-  return `/v1/sessions/${encodeURIComponent(id)}`;
+  return `/ui/api/sessions/${encodeURIComponent(id)}`;
+}
+
+function stripEnum(value, prefix) {
+  if (!value || typeof value !== "string") return "";
+  return value.startsWith(prefix) ? value.slice(prefix.length).toLowerCase() : value.toLowerCase();
+}
+
+function decisionLabel(value) {
+  return value === "PERMISSION_DECISION_ALLOW" ? "allowed" : "denied";
+}
+
+function eventKind(raw) {
+  for (const type of EVENT_TYPES) {
+    if (raw[type] !== undefined) return type;
+  }
+  return "";
 }
 
 function clip(s, n) {
@@ -135,27 +149,21 @@ function checkIcon() {
   return svg;
 }
 
-// ---- server, agents, sessions list ----------------------------------------------
+// ---- server metadata and sessions list --------------------------------------
 
-async function loadServer() {
-  try {
-    const h = await api("GET", "/healthz");
-    $("server").textContent = h.version || "";
-    $("workdir").textContent = h.workdir || "";
-    $("workdir").hidden = !h.workdir;
-  } catch (_) {
-    $("server").textContent = "offline";
-  }
-}
-
-async function loadAgents() {
+async function loadMeta() {
   const select = $("agent");
   const list = $("agents");
   try {
-    const data = await api("GET", "/v1/agents");
+    const m = await api("GET", "/ui/api/meta");
+    state.meta = m;
+    state.agents = {};
+    $("server").textContent = m.version || "";
+    $("workdir").textContent = m.workdir || "";
+    $("workdir").hidden = !m.workdir;
     select.replaceChildren();
     list.replaceChildren();
-    for (const a of data.agents || []) {
+    for (const a of m.agents || []) {
       state.agents[a.name] = a;
       const opt = el("option", "", a.available ? a.display_name : `${a.display_name} (not installed)`);
       opt.value = a.name;
@@ -168,33 +176,31 @@ async function loadAgents() {
     pickDefaultAgent();
     syncPermissionMode();
     renderSessions();
-  } catch (err) {
-    list.replaceChildren(el("div", "off", `Agents unavailable: ${err.message}`));
+    renderInfo();
+  } catch (_) {
+    $("server").textContent = "offline";
+    list.replaceChildren(el("div", "off", "Server offline"));
   }
 }
 
-// syncPermissionMode shows the chosen permission mode in the picker.
-function syncPermissionMode() {
-  const picker = $("permission-mode");
-  picker.value = state.permissionChoice;
-  picker.parentElement.dataset.mode = picker.value;
-}
-
-// pickDefaultAgent selects the agent for a new session: the one picked last
-// time if it is still available, otherwise the first available one.
 function pickDefaultAgent() {
   const select = $("agent");
   const usable = [...select.options].filter((o) => !o.disabled);
   const last = usable.find((o) => o.value === localStorage.getItem(AGENT_KEY));
-  if (last || usable[0]) select.value = (last || usable[0]).value;
+  const def = usable.find((o) => state.meta && o.value === state.meta.default_agent);
+  if (last || def || usable[0]) select.value = (last || def || usable[0]).value;
+}
+
+function syncPermissionMode() {
+  const picker = $("permission-mode");
+  picker.value = state.permissionChoice;
+  picker.parentElement.dataset.mode = stripEnum(picker.value, "PERMISSION_MODE_");
 }
 
 function agentName(id) {
-  return (state.agents[id] || {}).display_name || id;
+  return (state.agents[id] && state.agents[id].display_name) || id;
 }
 
-// showSessionControls leaves only the agent picker in the composer of an
-// open session: another agent can take over, the other settings are fixed.
 function showSessionControls(open) {
   $("new-controls").hidden = false;
   $("permission-mode").parentElement.hidden = open;
@@ -218,7 +224,6 @@ function saveSessions(list) {
   renderSessions();
 }
 
-// New sessions go to the top; existing ones keep their place in the list.
 function rememberSession(entry) {
   const list = knownSessions();
   const i = list.findIndex((x) => x.id === entry.id);
@@ -275,7 +280,7 @@ function resetView() {
   closeDetail();
   renderInputs();
   showError(null);
-  $("queue").hidden = true; // drawn again once a session is open
+  $("queue").hidden = true;
 }
 
 function newSession() {
@@ -288,7 +293,7 @@ function newSession() {
   $("main").classList.add("fresh");
   $("welcome").hidden = false;
   showSessionControls(false);
-  pickDefaultAgent(); // an open session had set the picker to its own agent
+  pickDefaultAgent();
   syncPermissionMode();
   renderInfo();
   setSendButton();
@@ -302,32 +307,32 @@ async function openSession(id) {
   try {
     info = await api("GET", sessionPath(id));
   } catch (err) {
-    if (err.status === 404) forgetSession(id);
+    if (err.status === 404 || err.status === 400) forgetSession(id);
     showError(new Error(`${id}: ${err.message}`));
     return;
   }
   resetView();
   state.id = id;
   state.info = info;
-  rememberSession({ id, agent: info.agent });
+  rememberSession({ id });
   sessionStorage.setItem(CURRENT_KEY, id);
 
   $("main").classList.remove("fresh");
   $("welcome").hidden = true;
   showSessionControls(true);
-  $("agent").value = info.agent;
+  if (info.agent) $("agent").value = info.agent;
   renderQueue();
   renderInfo();
-  setStatus(info.status);
+  setStatus(stripEnum(info.status, "STATUS_"));
   $("input").focus();
 
   const es = new EventSource(`${sessionPath(id)}/events?since=0`);
   for (const type of EVENT_TYPES) {
     es.addEventListener(type, (e) => {
       if (state.es !== es) return;
-      let event;
-      try { event = JSON.parse(e.data); } catch (_) { return; }
-      accept(event);
+      let raw;
+      try { raw = JSON.parse(e.data); } catch (_) { return; }
+      accept(raw);
     });
   }
   state.es = es;
@@ -344,8 +349,6 @@ async function refreshInfo() {
   if (!state.id) return;
   try {
     state.info = await api("GET", sessionPath(state.id));
-    rememberSession({ id: state.id, agent: state.info.agent }); // it may have switched
-    renderSessions();
     renderInfo();
     renderQueue();
   } catch (err) {
@@ -353,20 +356,17 @@ async function refreshInfo() {
   }
 }
 
-// The Compact button is there for an open session and works while it is idle.
 function setCompactButton() {
   const b = $("compact");
   b.hidden = !state.id || state.status === "closed";
   b.disabled = state.status !== "idle";
 }
 
-// compact asks the agent to compact its conversation. Progress and the
-// outcome arrive as events.
 async function compact() {
   if (!state.id || state.status !== "idle") return;
   $("compact").disabled = true;
   try {
-    await api("POST", `/v1/sessions/${encodeURIComponent(state.id)}/compactions`);
+    await api("POST", `${sessionPath(state.id)}/compact`);
   } catch (err) {
     showError(err);
     setCompactButton();
@@ -385,11 +385,9 @@ function setStatus(status) {
     state.queues.delete(state.id);
     renderQueue();
   }
-  // Replayed events flip the status quickly; send once it settles on idle.
   if (status === "idle") setTimeout(sendQueued, 150);
 }
 
-// The loading bar sits at the bottom of the conversation while the agent works.
 function showLoading(on) {
   const bar = $("loading");
   if (bar.hidden === !on) return;
@@ -400,8 +398,6 @@ function showLoading(on) {
   }
 }
 
-// While the agent works, the button stops it when the box is empty and
-// queues the message when there is one.
 function setSendButton() {
   const b = $("send");
   const running = state.status === "running";
@@ -415,10 +411,16 @@ function setSendButton() {
 
 // ---- events -----------------------------------------------------------------
 
-// accept handles each event once. EventSource reconnects replay from the
-// original position, so events at or below the last seq are skipped.
-function accept(e) {
-  if (typeof e.seq === "number") {
+function normalizeEvent(raw) {
+  const type = eventKind(raw);
+  const seq = Number(raw.seq);
+  return { seq, time: raw.time, type, agent: raw.agent || "", payload: raw[type] || {}, raw };
+}
+
+function accept(raw) {
+  const e = normalizeEvent(raw);
+  if (!e.type) return;
+  if (Number.isFinite(e.seq)) {
     if (e.seq <= state.lastSeq) return;
     state.lastSeq = e.seq;
   }
@@ -429,39 +431,41 @@ function accept(e) {
   if (turn) renderTurnMeta(turn);
   addListRow(e);
   if (e.type === "status") {
-    if (["running", "idle", "closed"].includes(e.status)) setStatus(e.status);
-    if (e.status === "idle") refreshInfo();
-    if (e.status === "closed") closeStream();
+    const st = stripEnum(e.payload.status, "STATUS_");
+    if (["running", "idle", "closed"].includes(st)) setStatus(st);
+    if (st === "idle") refreshInfo();
+    if (st === "closed") closeStream();
   }
+}
+
+function eventTool(e) {
+  if (e.type === "permission_request") return (e.payload.request && e.payload.request.tool) || "";
+  return e.payload.tool || "";
 }
 
 function eventText(e) {
+  const p = e.payload;
   switch (e.type) {
     case "status":
-      return [e.status, e.error, e.text].filter(Boolean).join(" · ");
-    case "permission_request":
-      return e.text || summarizeInput(e.input) || "";
+      return [stripEnum(p.status, "STATUS_"), p.error].filter(Boolean).join(" · ");
+    case "permission_request": {
+      const r = p.request || {};
+      return r.title || summarizeInput(r.input) || "";
+    }
     case "permission_response":
-      return [e.status, e.text].filter(Boolean).join(" · ");
-    case "usage":
-      return e.usage ? usageText(e.usage) : "";
+      return [decisionLabel(p.decision), p.message].filter(Boolean).join(" · ");
     default:
-      return e.text || "";
+      return p.text || "";
   }
 }
 
-function usageText(u) {
-  return `${u.input_tokens || 0} in · ${u.output_tokens || 0} out` + (u.cached_tokens ? ` · ${u.cached_tokens} cached` : "");
-}
-
-// group merges consecutive text and thinking deltas.
 function group(events) {
   const out = [];
   for (const e of events) {
     const last = out[out.length - 1];
     if (last && GROUPABLE.has(e.type) && last.type === e.type) {
       last.events.push(e);
-      last.text += e.text || "";
+      last.text += e.payload.text || "";
     } else {
       out.push({ type: e.type, events: [e], text: eventText(e) });
     }
@@ -470,8 +474,8 @@ function group(events) {
 }
 
 function groupValue(g) {
-  if (g.events.length === 1) return g.events[0];
-  return { type: g.type, count: g.events.length, text: g.text, events: g.events };
+  if (g.events.length === 1) return g.events[0].raw;
+  return { type: g.type, count: g.events.length, text: g.text, events: g.events.map((e) => e.raw) };
 }
 
 function groupLabel(g) {
@@ -480,13 +484,11 @@ function groupLabel(g) {
   return g.events.length > 1 ? `#${a.seq}–${b.seq} ${g.type} (${g.events.length} deltas)` : `#${a.seq} ${a.type}`;
 }
 
-// eventRow renders a group as one line: a dot in the type's colour, the
-// type, what happened, and the time since the input started.
 function eventRow(g, start) {
   const row = el("button", `ev-row t-${g.type}`);
   row.type = "button";
   const t = Date.parse(g.events[0].time);
-  const what = [g.events[0].tool, clip(g.text, 160)].filter(Boolean).join(" · ");
+  const what = [eventTool(g.events[0]), clip(g.text, 160)].filter(Boolean).join(" · ");
   row.append(
     el("span", `ev-dot b-${g.type}`),
     el("span", "ev-type", g.type + (g.events.length > 1 ? ` ×${g.events.length}` : "")),
@@ -497,37 +499,45 @@ function eventRow(g, start) {
   return row;
 }
 
-// ---- turns: one per input, with timings --------------------------------------
+// ---- turns: one per input, with timings -------------------------------------
 
 function trackTurn(e) {
   const t = Date.parse(e.time);
-  if (e.type === "status" && e.status === "running" && e.compaction) return null; // not an input
-  if (e.type === "status" && e.status === "running") {
-    // Events from before agents could switch carry no agent: it is the session's.
-    const agent = e.agent || (state.info && state.info.agent) || "";
-    const turn = { n: state.turns.length + 1, agent, input: e.text || "", start: t, ttfe: null, ttft: null,
-      total: null, status: "running", usage: null, error: "", events: [e], meta: null, open: false };
-    state.turns.push(turn);
+  if (e.type === "status") {
+    const st = stripEnum(e.payload.status, "STATUS_");
+    if (st === "running" && e.payload.compaction) return null;
+    if (st === "running") {
+      const agent = e.agent || (state.info && state.info.agent) || "";
+      const turn = { n: state.turns.length + 1, agent, input: "", start: t, ttfe: null, ttft: null,
+        total: null, status: "running", usage: null, error: "", events: [e], meta: null, open: false };
+      state.turns.push(turn);
+      return turn;
+    }
+    const turn = state.turns[state.turns.length - 1];
+    if (!turn || turn.total !== null) return null;
+    turn.events.push(e);
+    if (["completed", "failed", "canceled"].includes(st)) {
+      turn.total = t - turn.start;
+      turn.status = st;
+      turn.usage = e.payload.usage || null;
+      turn.error = e.payload.error || "";
+    }
+    renderInputs();
     return turn;
   }
   const turn = state.turns[state.turns.length - 1];
   if (!turn || turn.total !== null) return null;
   turn.events.push(e);
-  if (e.type === "status" && ["completed", "failed", "canceled"].includes(e.status)) {
-    turn.total = t - turn.start;
-    turn.status = e.status;
-    turn.usage = e.usage || null;
-    turn.error = e.error || "";
-  } else if (e.type !== "status" && e.type !== "permission_response") {
+  if (e.type === "input") {
+    turn.input = e.payload.text || "";
+  } else if (e.type !== "permission_response") {
     if (turn.ttfe === null) turn.ttfe = t - turn.start;
-    if (turn.ttft === null && e.type === "text") turn.ttft = t - turn.start;
+    if (turn.ttft === null && e.type === "output") turn.ttft = t - turn.start;
   }
   renderInputs();
   return turn;
 }
 
-// renderTurnMeta shows a turn's timings under its answer; clicking it
-// expands the events behind the turn.
 function renderTurnMeta(turn) {
   if (!turn.meta) {
     const box = el("div", "turn-meta");
@@ -540,8 +550,6 @@ function renderTurnMeta(turn) {
     box.append(line, el("div", "timeline"));
     turn.meta = append(box);
   }
-  // Keep the meta line below everything the turn rendered so far. Only the
-  // latest turn is still rendering; an earlier turn's line stays in place.
   const latest = turn === state.turns[state.turns.length - 1];
   if (latest && turn.meta.nextSibling) $("transcript").appendChild(turn.meta);
   const line = turn.meta.firstChild;
@@ -550,9 +558,8 @@ function renderTurnMeta(turn) {
   else parts.push(dur(turn.total));
   if (turn.ttft !== null) parts.push(`first token ${dur(turn.ttft)}`);
   else if (turn.ttfe !== null) parts.push(`first event ${dur(turn.ttfe)}`);
-  if (turn.usage) parts.push(`${turn.usage.input_tokens || 0} → ${turn.usage.output_tokens || 0} tokens`);
+  if (turn.usage) parts.push(`${Number(turn.usage.input_tokens || 0)} → ${Number(turn.usage.output_tokens || 0)} tokens`);
   parts.push(`${turn.events.length} events`);
-  // The line starts with who answered.
   if (turn.agent) line.replaceChildren(el("span", "meta-agent", agentName(turn.agent)), ` · ${parts.join(" · ")}`);
   else line.textContent = parts.join(" · ");
   line.className = `meta-line st-${turn.status}${turn.open ? " open" : ""}`;
@@ -562,7 +569,7 @@ function renderTurnMeta(turn) {
   if (turn.open) tl.replaceChildren(...group(turn.events).map((g) => eventRow(g, turn.start)));
 }
 
-// ---- transcript rendering ---------------------------------------------------------
+// ---- transcript rendering ---------------------------------------------------
 
 function append(node) {
   const s = $("scroll");
@@ -572,8 +579,6 @@ function append(node) {
   return node;
 }
 
-// Agent messages keep their raw text and are re-rendered (as Markdown when
-// they look like Markdown) at most once per animation frame while streaming.
 const rawText = new WeakMap();
 const dirty = new Set();
 
@@ -610,13 +615,17 @@ function agentMessage() {
 }
 
 function render(e) {
+  const p = e.payload;
   switch (e.type) {
     case "status":
       renderStatus(e);
       break;
-    case "text":
+    case "input":
+      append(el("div", "msg user", p.text || ""));
+      break;
+    case "output":
       state.thinking = null;
-      setAgentText(agentMessage(), agentText(agentMessage()) + (e.text || ""));
+      setAgentText(agentMessage(), agentText(agentMessage()) + (p.text || ""));
       break;
     case "thinking":
       if (!state.thinking) {
@@ -625,11 +634,11 @@ function render(e) {
         state.thinking = d.appendChild(el("pre"));
         append(d);
       }
-      state.thinking.textContent += e.text || "";
+      state.thinking.textContent += p.text || "";
       break;
     case "tool_use":
       state.thinking = null;
-      state.agentMsg = null; // text after a tool call starts a new message
+      state.agentMsg = null;
       renderTool(e);
       break;
     case "tool_result":
@@ -638,34 +647,30 @@ function render(e) {
         state.tool = null;
       }
       break;
-    case "result":
-      // The final answer is authoritative; replace streamed text with it.
-      if (e.text) setAgentText(agentMessage(), e.text);
-      break;
     case "error":
-      append(el("div", "note error", e.text || "Error"));
+      append(el("div", "note error", p.text || "Error"));
       break;
     case "permission_request":
-      renderPermission(e);
+      if (p.request) renderPermission(p.request);
       break;
     case "permission_response":
-      resolvePermission(e.id, e.status, e.text);
+      resolvePermission(p.id, decisionLabel(p.decision), p.message);
       break;
   }
 }
 
 function renderStatus(e) {
-  switch (e.status) {
+  const p = e.payload;
+  const st = stripEnum(p.status, "STATUS_");
+  switch (st) {
     case "running":
       state.agentMsg = null;
       state.thinking = null;
       state.tool = null;
-      if (e.compaction) {
+      if (p.compaction) {
         state.compactNote = append(el("div", "note", "Compacting the conversation…"));
         break;
       }
-      append(el("div", "msg user", e.text || ""));
-      // Another agent took over the session with this input.
       if (e.agent && state.turnAgent && e.agent !== state.turnAgent) {
         append(el("div", "note switch", `Switched to ${agentName(e.agent)}`));
       }
@@ -675,18 +680,16 @@ function renderStatus(e) {
       }
       break;
     case "completed":
-      if (e.compaction) {
+      if (p.compaction) {
         if (state.compactNote) state.compactNote.textContent = "Conversation compacted";
         state.compactNote = null;
-        break;
       }
-      if (e.text && (!state.agentMsg || !agentText(state.agentMsg))) setAgentText(agentMessage(), e.text);
       break;
     case "failed":
     case "canceled":
-      if (e.compaction && state.compactNote) state.compactNote.remove();
+      if (p.compaction && state.compactNote) state.compactNote.remove();
       state.compactNote = null;
-      append(el("div", "note error", e.error ? `${e.status}: ${e.error}` : e.status));
+      append(el("div", "note error", p.error ? `${st}: ${p.error}` : st));
       break;
     case "closed":
       append(el("div", "note", "Session closed"));
@@ -694,31 +697,28 @@ function renderStatus(e) {
   }
 }
 
-// A tool call is a quiet one-liner that expands into the event behind it.
 function renderTool(e) {
+  const p = e.payload;
   const d = el("details", "tool");
   const s = el("summary");
-  s.append(el("span", "tool-name", e.tool || "tool"));
-  if (e.text) s.append(el("code", "tool-arg", clip(e.text, 200)));
+  s.append(el("span", "tool-name", p.tool || "tool"));
+  if (p.text) s.append(el("code", "tool-arg", clip(p.text, 200)));
   d.appendChild(s);
   d.addEventListener("toggle", () => {
     if (d.open && d.childNodes.length === 1) {
       const pre = el("pre", "json");
-      pre.appendChild(highlightJSON(e.raw !== undefined ? e.raw : e));
+      pre.appendChild(highlightJSON(e.raw));
       d.appendChild(pre);
     }
   });
   state.tool = append(d);
 }
 
-// renderPermission shows a permission request as one row: the tool, what it
-// wants to do, and the two answers. The full arguments are in the tool call
-// above it and in the inspector.
-function renderPermission(e) {
+function renderPermission(req) {
   const card = el("div", "permission");
-  card.appendChild(el("span", "title", e.tool || "tool"));
-  const hasInput = e.input && typeof e.input === "object" && Object.keys(e.input).length > 0;
-  const summary = e.text || summarizeInput(e.input) || (hasInput ? JSON.stringify(e.input) : "");
+  card.appendChild(el("span", "title", req.tool || "tool"));
+  const hasInput = req.input && typeof req.input === "object" && Object.keys(req.input).length > 0;
+  const summary = req.title || summarizeInput(req.input) || (hasInput ? JSON.stringify(req.input) : "");
   const what = el("code", "summary", summary);
   what.title = summary;
   card.appendChild(what);
@@ -726,15 +726,14 @@ function renderPermission(e) {
   const deny = el("button", "", "Deny");
   const allow = el("button", "primary", "Allow");
   allow.type = deny.type = "button";
-  allow.addEventListener("click", () => answerPermission(e.id, "allow", card));
-  deny.addEventListener("click", () => answerPermission(e.id, "deny", card));
+  allow.addEventListener("click", () => answerPermission(req.id, "PERMISSION_DECISION_ALLOW", card));
+  deny.addEventListener("click", () => answerPermission(req.id, "PERMISSION_DECISION_DENY", card));
   actions.append(deny, allow);
   card.appendChild(actions);
-  state.permissions.set(e.id, card);
+  state.permissions.set(req.id, card);
   append(card);
 }
 
-// summarizeInput picks the human-readable part of a tool's arguments.
 function summarizeInput(input) {
   if (!input || typeof input !== "object") return "";
   for (const key of ["command", "CommandLine", "cmd", "file_path", "AbsolutePath", "TargetFile", "path", "url", "pattern", "query", "description"]) {
@@ -770,7 +769,7 @@ function resolvePermission(id, status, message) {
   card.appendChild(decision);
 }
 
-// ---- inspector ----------------------------------------------------------------
+// ---- inspector --------------------------------------------------------------
 
 function setInspector(open, remember = true) {
   $("inspector").hidden = !open;
@@ -789,17 +788,15 @@ function renderInfo() {
     return;
   }
   const add = (k, v, cls) => dl.append(el("dt", "", k), el("dd", cls || "", v === "" || v == null ? "–" : String(v)));
+  const st = state.status || stripEnum(info.status, "STATUS_");
   add("id", info.id, "mono");
-  add("agent", info.agent);
-  add("status", state.status || info.status, `st-${state.status || info.status}`);
-  add("permission_mode", info.permission_mode);
-  add("model", info.model || "default");
-  add("workdir", info.workdir, "mono");
-  if ((info.mcp_servers || []).length) add("mcp_servers", info.mcp_servers.join(", "));
-  if ((info.env || []).length) add("env", info.env.join(", "));
-  add("created", info.created_at && new Date(info.created_at).toLocaleString());
-  add("updated", info.updated_at && new Date(info.updated_at).toLocaleString());
-  if (info.last_result && info.last_result.usage) add("last usage", usageText(info.last_result.usage));
+  if (info.agent) add("agent", info.agent);
+  add("atespace", info.atespace);
+  add("status", st, `st-${st}`);
+  add("permission_mode", stripEnum(info.permission_mode, "PERMISSION_MODE_"));
+  if (state.meta && state.meta.workdir) add("workdir", state.meta.workdir, "mono");
+  add("created", info.create_time && new Date(info.create_time).toLocaleString());
+  add("updated", info.update_time && new Date(info.update_time).toLocaleString());
 }
 
 function renderInputs() {
@@ -823,7 +820,7 @@ function renderInputs() {
       el("td", "num", dur(t.ttfe)),
       el("td", "num", dur(t.ttft)),
       el("td", "num", t.total === null ? "…" : dur(t.total)),
-      el("td", "num", u ? `${u.input_tokens || 0}→${u.output_tokens || 0}` : "–"),
+      el("td", "num", u ? `${Number(u.input_tokens || 0)}→${Number(u.output_tokens || 0)}` : "–"),
     );
     tr.addEventListener("click", () => {
       t.open = true;
@@ -834,22 +831,19 @@ function renderInputs() {
   }
 }
 
-// The event list has one row per event (text and thinking deltas are
-// grouped) and a divider where each input starts. Offsets are relative to
-// the input an event belongs to.
 function addListRow(e) {
   const list = state.list;
   const box = $("event-list");
   countType(e.type);
-  if (e.type === "status" && e.status === "running") {
-    if (!e.compaction) list.turn = (list.turn || 0) + 1;
+  if (e.type === "status" && stripEnum(e.payload.status, "STATUS_") === "running") {
+    if (!e.payload.compaction) list.turn = (list.turn || 0) + 1;
     list.start = Date.parse(e.time);
-    box.appendChild(el("div", "ev-turn", e.compaction ? "Compaction" : `Input ${list.turn}`));
+    box.appendChild(el("div", "ev-turn", e.payload.compaction ? "Compaction" : `Input ${list.turn}`));
   }
   if (list.last && GROUPABLE.has(e.type) && list.last.g.type === e.type) {
     const g = list.last.g;
     g.events.push(e);
-    g.text += e.text || "";
+    g.text += e.payload.text || "";
     const fresh = eventRow(g, list.last.start);
     list.last.row.replaceWith(fresh);
     list.last.row = fresh;
@@ -866,11 +860,9 @@ function addListRow(e) {
 function filterRow(row, g) {
   const q = $("filter-text").value.trim().toLowerCase();
   row.hidden = (state.typeFilter !== "" && state.typeFilter !== g.type) ||
-    (q !== "" && !`${g.type} ${g.events[0].tool || ""} ${g.text}`.toLowerCase().includes(q));
+    (q !== "" && !`${g.type} ${eventTool(g.events[0])} ${g.text}`.toLowerCase().includes(q));
 }
 
-// rebuildList redraws the list, for a changed filter. It groups first and
-// builds each row once, so long runs of deltas stay cheap.
 function rebuildList() {
   state.list = { last: null };
   const box = $("event-list");
@@ -882,15 +874,15 @@ function rebuildList() {
   let turn = 0;
   let last = null;
   for (const e of state.events) {
-    if (e.type === "status" && e.status === "running") {
+    if (e.type === "status" && stripEnum(e.payload.status, "STATUS_") === "running") {
       start = Date.parse(e.time);
-      if (!e.compaction) turn++;
-      rows.push(el("div", "ev-turn", e.compaction ? "Compaction" : `Input ${turn}`));
+      if (!e.payload.compaction) turn++;
+      rows.push(el("div", "ev-turn", e.payload.compaction ? "Compaction" : `Input ${turn}`));
       last = null;
     }
     if (last && GROUPABLE.has(e.type) && last.g.type === e.type) {
       last.g.events.push(e);
-      last.g.text += e.text || "";
+      last.g.text += e.payload.text || "";
     } else {
       last = { g: { type: e.type, events: [e], text: eventText(e) }, row: null, start };
       rows.push(last);
@@ -909,7 +901,6 @@ function rebuildList() {
   box.scrollTop = box.scrollHeight;
 }
 
-// The type picker lists every event type with how many the session has.
 function renderTypeFilter() {
   const sel = $("type-filter");
   sel.replaceChildren();
@@ -954,25 +945,25 @@ function closeDetail() {
 
 // ---- actions ----------------------------------------------------------------
 
-// request returns the path and body the composer would send.
-function request(mode) {
-  const body = { input: $("input").value, mode };
+function sendBody() {
+  const body = { input: { text: $("input").value } };
   if (state.id) {
-    // Naming another agent hands the session over to it.
+    body.session_id = state.id;
     if (state.info && $("agent").value && $("agent").value !== state.info.agent) body.agent = $("agent").value;
-    return { path: sessionPath(state.id), body };
+    return body;
   }
-  body.agent = $("agent").value;
+  if ($("agent").value) body.agent = $("agent").value;
   body.permission_mode = $("permission-mode").value;
-  if ($("model").value.trim()) body.model = $("model").value.trim();
   const id = $("session-id").value.trim();
-  return { path: id ? sessionPath(id) : "/v1/sessions", body };
+  if (id) body.session_id = id;
+  return body;
 }
 
-function curl() {
-  const { path, body } = request("stream");
+function grpcurl() {
+  const { agent: _, ...protoBody } = sendBody();
   const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
-  return `curl -sN -X POST ${q(location.origin + path)} -H 'Content-Type: application/json' -d ${q(JSON.stringify(body))}`;
+  const tls = location.protocol === "https:" ? "" : "-plaintext ";
+  return `grpcurl ${tls}-import-path api/v1alpha1 -proto agent_service.proto -d ${q(JSON.stringify(protoBody))} ${q(location.host)} ax.v1alpha1.AgentService/Send`;
 }
 
 async function submit(ev) {
@@ -980,31 +971,28 @@ async function submit(ev) {
   const input = $("input");
   if (state.status === "running") {
     if (input.value.trim()) {
-      // The session takes one input at a time: keep this one for later.
-      // Record the chosen agent so an earlier queued switch does not change
-      // who handles this message.
-      const req = request("background");
-      if ($("agent").value) req.body.agent = $("agent").value;
-      queue(req);
+      const body = sendBody();
+      if ($("agent").value) body.agent = $("agent").value;
+      queue(body);
       input.value = "";
       autoGrow();
       setSendButton();
     } else if (ev.submitter) {
-      cancelInput(); // the stop button; Enter in an empty box does nothing
+      cancelInput();
     }
     return;
   }
   if (!input.value.trim()) return;
   showError(null);
   $("send").disabled = true;
-  const { path, body } = request("background");
+  const body = sendBody();
   try {
-    const res = await api("POST", path, body);
+    const sess = await api("POST", "/ui/api/send", body);
     input.value = "";
     if (!state.id) {
       $("session-id").value = "";
-      rememberSession({ id: res.session_id, agent: body.agent, title: clip(body.input, 60) });
-      await openSession(res.session_id);
+      rememberSession({ id: sess.id, title: clip(body.input.text, 60) });
+      await openSession(sess.id);
     }
   } catch (err) {
     showError(err);
@@ -1014,30 +1002,27 @@ async function submit(ev) {
   }
 }
 
-// ---- queue: messages typed while the agent works ---------------------------------
+// ---- queue: messages typed while the agent works ----------------------------
 
-function queue(req) {
+function queue(body) {
   const list = state.queues.get(state.id) || [];
-  list.push(req);
+  list.push(body);
   state.queues.set(state.id, list);
   renderQueue();
 }
 
-// renderQueue draws the queue as a panel on top of the message box: one row
-// per message, in sending order, each with an edit and a remove button.
 function renderQueue() {
   const box = $("queue");
   const list = state.queues.get(state.id) || [];
   box.hidden = list.length === 0;
-  let prev = state.turnAgent || (state.info && state.info.agent) || "";
   const rows = [];
-  list.forEach((req, i) => {
+  let prev = state.turnAgent || (state.info && state.info.agent) || "";
+  list.forEach((body, i) => {
     const row = el("li");
-    const text = el("span", "q-text", clip(req.body.input, 300));
-    text.title = req.body.input;
+    const text = el("span", "q-text", clip(body.input.text, 300));
+    text.title = body.input.text;
     row.append(el("span", "q-n", String(i + 1)), text);
-    // A message that hands the session to another agent says so.
-    const agent = req.body.agent || prev;
+    const agent = body.agent || prev;
     if (agent && prev && agent !== prev) row.appendChild(el("span", "q-agent", agentName(agent)));
     if (agent) prev = agent;
     const edit = el("button", "q-btn");
@@ -1045,13 +1030,13 @@ function renderQueue() {
     edit.title = "Edit";
     edit.setAttribute("aria-label", "Edit queued message");
     edit.appendChild($("edit-icon").content.cloneNode(true));
-    edit.addEventListener("click", () => editQueued(req));
+    edit.addEventListener("click", () => editQueued(body));
     const remove = el("button", "q-btn", "✕");
     remove.type = "button";
     remove.title = "Remove from the queue";
     remove.setAttribute("aria-label", remove.title);
     remove.addEventListener("click", () => {
-      unqueue(req);
+      unqueue(body);
       renderQueue();
     });
     row.append(edit, remove);
@@ -1061,40 +1046,35 @@ function renderQueue() {
   box.replaceChildren(head, ...rows);
 }
 
-function unqueue(req) {
+function unqueue(body) {
   const list = state.queues.get(state.id) || [];
-  const at = list.indexOf(req);
+  const at = list.indexOf(body);
   if (at >= 0) list.splice(at, 1);
 }
 
-// editQueued takes a message out of the queue and puts it in the message
-// box, with its agent. Sending it again adds it to the end of the queue.
-function editQueued(req) {
-  unqueue(req);
+function editQueued(body) {
+  unqueue(body);
   renderQueue();
   const input = $("input");
-  const draft = input.value.trim() ? input.value.replace(/\s+$/, "") + "\n\n" : ""; // keep what is being typed
-  input.value = draft + req.body.input;
-  if (req.body.agent && state.agents[req.body.agent]) $("agent").value = req.body.agent;
+  const draft = input.value.trim() ? input.value.replace(/\s+$/, "") + "\n\n" : "";
+  input.value = draft + body.input.text;
+  if (body.agent && state.agents[body.agent]) $("agent").value = body.agent;
   autoGrow();
   setSendButton();
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length);
 }
 
-// sendQueued sends the open session's next queued message once it is idle.
-// The message after it goes out when that one is done.
 async function sendQueued() {
   const id = state.id;
   const list = state.queues.get(id) || [];
   if (!id || state.status !== "idle" || state.flushing || list.length === 0) return;
   state.flushing = true;
-  const req = list[0];
+  const body = list[0];
   try {
-    await api("POST", req.path, req.body);
+    await api("POST", "/ui/api/send", body);
     list.shift();
   } catch (err) {
-    // Still busy (another client got in first): keep it for the next idle.
     if (err.status !== 409) {
       list.shift();
       showError(new Error(`Queued message not sent: ${err.message}`));
@@ -1113,8 +1093,6 @@ async function cancelInput() {
   }
 }
 
-// Delete asks for a second click instead of a native confirm dialog. The
-// armed session is kept by id because the session list is re-rendered.
 const deleteArmed = { id: null, timer: null };
 
 function deleteButton(id) {
@@ -1157,12 +1135,10 @@ function disarmDelete() {
   renderSessions();
 }
 
-// ---- wiring ---------------------------------------------------------------------
+// ---- wiring -----------------------------------------------------------------
 
 document.addEventListener("DOMContentLoaded", () => {
   renderTypeFilter();
-  // Open by default, except where the inspector would cover the conversation
-  // (see the 1100px breakpoint in style.css). The user's last choice wins.
   const saved = localStorage.getItem(INSPECTOR_KEY);
   setInspector(saved ? saved === "1" : window.matchMedia("(min-width: 1101px)").matches, false);
   $("composer").addEventListener("submit", submit);
@@ -1171,10 +1147,9 @@ document.addEventListener("DOMContentLoaded", () => {
   $("permission-mode").addEventListener("change", (ev) => { state.permissionChoice = ev.target.value; syncPermissionMode(); });
   $("options-toggle").addEventListener("click", () => { $("options").hidden = !$("options").hidden; });
   $("compact").addEventListener("click", compact);
-  $("copy-curl").addEventListener("click", (ev) => copy(curl(), ev.currentTarget));
+  $("copy-curl").addEventListener("click", (ev) => copy(grpcurl(), ev.currentTarget));
   $("inspector-toggle").addEventListener("click", () => setInspector($("inspector").hidden));
   $("inspector-close").addEventListener("click", () => setInspector(false));
-  // Escape backs out of a pending "Delete?"; Ctrl+N starts a new session.
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && deleteArmed.id) disarmDelete();
     if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "n") {
@@ -1190,8 +1165,6 @@ document.addEventListener("DOMContentLoaded", () => {
     if (detailValue) copy(JSON.stringify(detailValue, null, 2), ev.currentTarget);
   });
 
-  // The conversation stays at its end when the area below it grows (the
-  // queue appears, the message box gets taller), so nothing new is covered.
   const scroll = $("scroll");
   let atEnd = true;
   scroll.addEventListener("scroll", () => { atEnd = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120; });
@@ -1199,9 +1172,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const input = $("input");
   input.addEventListener("input", () => { autoGrow(); setSendButton(); });
-  // Enter sends, Shift+Enter adds a new line. The line break is blocked both
-  // on keydown and at insertion time (beforeinput), since some input paths
-  // still insert it after a cancelled keydown.
   let sendingAt = 0;
   input.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
@@ -1216,9 +1186,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (lineBreak && performance.now() - sendingAt < 1000) ev.preventDefault();
   });
 
-  const resumeId = sessionStorage.getItem(CURRENT_KEY); // newSession clears it
+  const resumeId = sessionStorage.getItem(CURRENT_KEY);
   renderSessions();
   newSession();
-  loadServer();
-  loadAgents().then(() => { if (resumeId) openSession(resumeId); });
+  loadMeta().then(() => { if (resumeId) openSession(resumeId); });
 });

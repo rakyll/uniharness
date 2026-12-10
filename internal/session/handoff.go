@@ -41,6 +41,7 @@ func handoffPrompt(events []StreamEvent, input string) string {
 func transcript(events []StreamEvent, max int) string {
 	var turns []string
 	var b, text strings.Builder
+	var agent string
 	open := false
 	flush := func() {
 		if open {
@@ -48,6 +49,7 @@ func transcript(events []StreamEvent, max int) string {
 		}
 		b.Reset()
 		text.Reset()
+		agent = ""
 		open = false
 	}
 	for _, e := range events {
@@ -57,14 +59,16 @@ func transcript(events []StreamEvent, max int) string {
 		case e.Type == EventStatus && e.Status == string(StatusRunning):
 			flush()
 			open = true
+			agent = e.Agent
+		case !open:
+			// Events of an input whose start is no longer retained.
+		case e.Type == EventInput:
 			fmt.Fprintf(&b, "User: %s\n\n", e.Text)
-			if e.Agent != "" {
-				fmt.Fprintf(&b, "Assistant (%s):\n", e.Agent)
+			if agent != "" {
+				fmt.Fprintf(&b, "Assistant (%s):\n", agent)
 			} else {
 				b.WriteString("Assistant:\n")
 			}
-		case !open:
-			// Events of an input whose start is no longer retained.
 		case e.Type == harness.EventToolUse:
 			fmt.Fprintf(&b, "[tool %s]\n", clip(strings.TrimSpace(e.Tool+" "+e.Text), 200))
 		case e.Type == harness.EventText:

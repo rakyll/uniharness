@@ -1,5 +1,5 @@
-// Command uniharness runs the uniharness server: a session-based HTTP API in
-// front of popular coding agents (Claude Code, Codex, Antigravity).
+// Command uniharness runs the uniharness server: an ax.v1alpha1.AgentService
+// gRPC API in front of a coding agent CLI (Antigravity, Claude Code or Codex).
 package main
 
 import (
@@ -20,6 +20,8 @@ import (
 	"github.com/rakyll/uniharness/internal/harness"
 	"github.com/rakyll/uniharness/internal/server"
 	"github.com/rakyll/uniharness/internal/session"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 func main() {
@@ -32,18 +34,17 @@ func main() {
 func run() error {
 	var (
 		addr             = flag.String("addr", "127.0.0.1:7777", "listen address; the API has no authentication, so keep it on loopback")
-		allowAgents      = flag.String("allow-agents", "", `comma-separated agents sessions may use, e.g. "claude,codex" (default: all agents)`)
-		allowBypass      = flag.Bool("allow-bypass", false, `allow sessions with permission_mode "bypass" (agents run tools without approval)`)
-		allowStdio       = flag.Bool("allow-mcp-stdio", false, "allow sessions to configure stdio MCP servers (runs arbitrary local commands)")
+		agentName        = flag.String("agent", "", "default agent for gRPC AgentService sessions: agy, claude or codex (default: first installed)")
+		allowBypass      = flag.Bool("allow-bypass", false, `allow sessions with PERMISSION_MODE_BYPASS (agent runs tools without approval)`)
 		agentIdleTimeout = flag.Duration("agent-idle-timeout", 10*time.Minute, "stop a session's agent process after it has been idle this long (it restarts on the next input)")
 		inputTimeout     = flag.Duration("input-timeout", 30*time.Minute, "maximum time an agent may spend on one input")
 		configDir        = flag.String("config-dir", "", `directory where uniharness keeps its files, such as sessions (default "~/.uniharness"; "none" keeps everything in memory)`)
 		tlsCert          = flag.String("tls-cert", "", "TLS certificate file")
 		tlsKey           = flag.String("tls-key", "", "TLS key file")
+		agyBin           = flag.String("agy-bin", "", "path to the agy binary (default: PATH lookup)")
 		claudeBin        = flag.String("claude-bin", "", "path to the claude binary (default: PATH lookup)")
 		codexBin         = flag.String("codex-bin", "", "path to the codex binary (default: PATH lookup)")
-		agyBin           = flag.String("agy-bin", "", "path to the agy binary (default: PATH lookup)")
-		workDir          = flag.String("workdir", "", "directory the agents work in (default: current directory)")
+		workDir          = flag.String("workdir", "", "directory the agent works in (default: current directory)")
 		disallowUI       = flag.Bool("disallow-ui", false, "do not serve the web UI under /ui/")
 	)
 	flag.Parse()
@@ -51,15 +52,16 @@ func run() error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
 
-	agents, err := allowedAgents(*allowAgents,
+	allAgents := []harness.Harness{
+		&harness.Antigravity{Path: *agyBin},
 		&harness.Claude{Path: *claudeBin},
 		&harness.Codex{Path: *codexBin},
-		&harness.Antigravity{Path: *agyBin},
-	)
+	}
+	agent, err := selectAgent(*agentName, allAgents...)
 	if err != nil {
 		return err
 	}
-	reg := harness.NewRegistry(agents...)
+	reg := harness.NewRegistry(allAgents...)
 	for _, h := range reg.List() {
 		if bin, err := h.Binary(); err == nil {
 			log.Info("agent available", "agent", h.Name(), "binary", bin)
@@ -81,52 +83,109 @@ func run() error {
 	}
 
 	mgr, err := session.NewManager(session.Config{
-		WorkDir: *workDir, AllowBypass: *allowBypass, AllowMCPStdio: *allowStdio,
-		AgentIdleTimeout: *agentIdleTimeout, InputTimeout: *inputTimeout, SessionsDir: sessionsDir, Logger: log,
+		WorkDir:          *workDir,
+		AllowBypass:      *allowBypass,
+		AgentIdleTimeout: *agentIdleTimeout,
+		InputTimeout:     *inputTimeout,
+		SessionsDir:      sessionsDir,
+		Logger:           log,
 	}, reg)
 	if err != nil {
 		return err
 	}
 	defer mgr.Shutdown()
 
-	api, err := server.New(mgr, server.Config{DisallowUI: *disallowUI, Logger: log})
+	useTLS := *tlsCert != "" || *tlsKey != ""
+	var grpcOpts []grpc.ServerOption
+	if *disallowUI && useTLS {
+		creds, err := credentials.NewServerTLSFromFile(*tlsCert, *tlsKey)
+		if err != nil {
+			return err
+		}
+		grpcOpts = append(grpcOpts, grpc.Creds(creds))
+	}
+
+	api, err := server.New(mgr, server.Config{
+		Agent:      agent.Name(),
+		DisallowUI: *disallowUI,
+		Logger:     log,
+	}, grpcOpts...)
 	if err != nil {
 		return err
 	}
 
-	useTLS := *tlsCert != "" || *tlsKey != ""
 	if host, _, err := net.SplitHostPort(*addr); err == nil && !isLoopback(host) {
 		// TODO(security): consider refusing to start instead of warning.
 		log.Warn("listening on a non-loopback address: the API has no authentication, so anyone who can reach it can run agents on this machine", "addr", *addr)
 	}
 
-	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           api,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		// WriteTimeout is intentionally unset: inputs sent in "default" mode and SSE
-		// streams can legitimately last as long as -input-timeout.
-		MaxHeaderBytes: 64 << 10,
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	log.Info("uniharness listening", "addr", *addr, "agent", agent.Name(), "tls", useTLS, "workdir", mgr.WorkDir(), "version", server.Version)
+
+	if *disallowUI {
+		return serveGRPC(ctx, *addr, api.GRPCServer(), mgr, log)
+	}
+	log.Info("web UI", "url", uiURL(*addr, useTLS))
+	return serveMuxed(ctx, *addr, *tlsCert, *tlsKey, api, mgr, log)
+}
+
+func serveGRPC(ctx context.Context, addr string, gs *grpc.Server, mgr *session.Manager, log *slog.Logger) error {
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("uniharness listening", "addr", *addr, "tls", useTLS, "workdir", mgr.WorkDir(), "version", server.Version)
-		if !*disallowUI {
-			log.Info("web UI", "url", uiURL(*addr, useTLS))
+		errc <- gs.Serve(lis)
+	}()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+		log.Info("shutting down")
+		mgr.Shutdown()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			gs.GracefulStop()
+		}()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			gs.Stop()
 		}
+		return nil
+	}
+}
+
+func serveMuxed(ctx context.Context, addr, tlsCert, tlsKey string, handler http.Handler, mgr *session.Manager, log *slog.Logger) error {
+	useTLS := tlsCert != "" || tlsKey != ""
+	protos := new(http.Protocols)
+	protos.SetHTTP1(true)
+	if useTLS {
+		protos.SetHTTP2(true)
+	} else {
+		protos.SetUnencryptedHTTP2(true)
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		Protocols:         protos,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// ReadTimeout and WriteTimeout stay unset for long-lived gRPC and SSE streams.
+		MaxHeaderBytes: 64 << 10,
+	}
+	errc := make(chan error, 1)
+	go func() {
 		if useTLS {
-			errc <- srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+			errc <- srv.ListenAndServeTLS(tlsCert, tlsKey)
 		} else {
 			errc <- srv.ListenAndServe()
 		}
 	}()
-
 	select {
 	case err := <-errc:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -134,37 +193,37 @@ func run() error {
 		}
 	case <-ctx.Done():
 		log.Info("shutting down")
-		mgr.Shutdown() // cancel in-flight inputs so streaming handlers return
+		mgr.Shutdown()
 		shCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shCtx)
+		if err := srv.Shutdown(shCtx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	return nil
 }
 
-// allowedAgents returns the agents selected by the -allow-agents value: a
-// comma-separated list of agent names. An empty value selects all of them.
-func allowedAgents(allow string, all ...harness.Harness) ([]harness.Harness, error) {
-	if strings.TrimSpace(allow) == "" {
-		return all, nil
-	}
+// selectAgent picks the harness named by -agent, or the first installed
+// harness in order when name is empty.
+func selectAgent(name string, all ...harness.Harness) (harness.Harness, error) {
 	var names []string
-	selected := map[string]bool{}
-	for _, name := range strings.Split(allow, ",") {
-		selected[strings.TrimSpace(name)] = true
-	}
-	var out []harness.Harness
 	for _, h := range all {
 		names = append(names, h.Name())
-		if selected[h.Name()] {
-			out = append(out, h)
-			delete(selected, h.Name())
+	}
+	if strings.TrimSpace(name) != "" {
+		for _, h := range all {
+			if h.Name() == name {
+				return h, nil
+			}
+		}
+		return nil, fmt.Errorf("-agent: unknown agent %q (want one of %s)", name, strings.Join(names, ", "))
+	}
+	for _, h := range all {
+		if _, err := h.Binary(); err == nil {
+			return h, nil
 		}
 	}
-	for name := range selected {
-		return nil, fmt.Errorf("-allow-agents: unknown agent %q (want a comma-separated list of %s)", name, strings.Join(names, ", "))
-	}
-	return out, nil
+	return nil, fmt.Errorf("no agent installed (install one of %s, or set -agent)", strings.Join(names, ", "))
 }
 
 func isLoopback(host string) bool {

@@ -1,25 +1,27 @@
 #!/bin/sh
-# Smoke test against a running uniharness server.
-# Usage: scripts/smoke.sh [agent] [base_url]
+# Smoke test against a running uniharness gRPC server (requires grpcurl and python3).
+# Usage: scripts/smoke.sh [addr]
 set -eu
-H=${1:-agy}
-BASE=${2:-http://127.0.0.1:7777}
-JSON="Content-Type: application/json"
+ADDR=${1:-127.0.0.1:7777}
+CALL() {
+	grpcurl -plaintext -import-path api/v1alpha1 -proto agent_service.proto -d "$2" "$ADDR" "ax.v1alpha1.AgentService/$1"
+}
 
-echo "== agents"
-curl -sf "$BASE/v1/agents"
-
-echo "== input 1 (default mode; creates the $H session)"
-OUT=$(curl -sf -H "$JSON" -d "{\"agent\":\"$H\",\"permission_mode\":\"accept_edits\",\"input\":\"Remember the number 42. Reply with just OK.\"}" "$BASE/v1/sessions")
+echo "== Send input 1"
+OUT=$(CALL Send '{"permission_mode":"PERMISSION_MODE_ACCEPT_EDITS","input":{"text":"Remember the number 42. Reply with just OK."}}')
 echo "$OUT"
-SID=$(echo "$OUT" | sed -n 's/^  "session_id": "\(.*\)",$/\1/p')
+SID=$(printf '%s' "$OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 echo "session: $SID"
 
-echo "== input 2 (stream)"
-curl -sfN -H "$JSON" -d '{"input":"What number did I ask you to remember? Reply with just the number.","mode":"stream"}' \
-	"$BASE/v1/sessions/$SID" | grep -E '^event: |"text"' | cut -c1-200
+echo "== GetSession"
+CALL GetSession "{\"session_id\":\"$SID\"}"
 
-echo "== session"
-curl -sf "$BASE/v1/sessions/$SID"
+echo "== StreamEvents (ctrl-c to stop, or wait after delete)"
+CALL StreamEvents "{\"session_id\":\"$SID\"}" &
+SPID=$!
+sleep 2
+kill "$SPID" 2>/dev/null || true
+wait "$SPID" 2>/dev/null || true
 
-curl -sf -X DELETE "$BASE/v1/sessions/$SID" && echo "deleted $SID"
+echo "== DeleteSession"
+CALL DeleteSession "{\"session_id\":\"$SID\"}" && echo "deleted $SID"

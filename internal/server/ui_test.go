@@ -54,9 +54,9 @@ func TestUI(t *testing.T) {
 	if resp, _ := http.Get(ts.URL + "/ui/missing.js"); resp.StatusCode != 404 {
 		t.Fatalf("missing file = %d", resp.StatusCode)
 	}
-	// The API keeps its own, stricter CSP.
-	if resp, _ := http.Get(ts.URL + "/v1/agents"); !strings.HasPrefix(resp.Header.Get("Content-Security-Policy"), "default-src 'none'; frame-ancestors") {
-		t.Fatalf("API CSP = %q", resp.Header.Get("Content-Security-Policy"))
+	// The private UI bridge keeps its own, stricter CSP.
+	if resp, _ := http.Get(ts.URL + "/ui/api/meta"); !strings.HasPrefix(resp.Header.Get("Content-Security-Policy"), "default-src 'none'; frame-ancestors") {
+		t.Fatalf("bridge CSP = %q", resp.Header.Get("Content-Security-Policy"))
 	}
 }
 
@@ -95,19 +95,16 @@ func TestDisallowUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(mgr, Config{DisallowUI: true, Logger: log})
+	s, err := New(mgr, Config{Agent: "echo", DisallowUI: true, Logger: log})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(s)
 	t.Cleanup(func() { ts.Close(); mgr.Shutdown() })
-	for _, path := range []string{"/ui", "/ui/", "/ui/app.js"} {
+	for _, path := range []string{"/ui", "/ui/", "/ui/app.js", "/ui/api/meta"} {
 		r, m := do(t, ts, "GET", path, "")
 		if r.StatusCode != 404 {
 			t.Errorf("GET %s = %d %v, want 404", path, r.StatusCode, m)
 		}
-	}
-	if r, _ := do(t, ts, "GET", "/healthz", ""); r.StatusCode != 200 {
-		t.Errorf("GET /healthz = %d, want 200", r.StatusCode)
 	}
 }

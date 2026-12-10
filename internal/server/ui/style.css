@@ -337,7 +337,8 @@ details.tool .json { margin-top: 6px; }
 .ev-turn::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
 .event-list.filtered .ev-turn { display: none; }
 .b-status { color: var(--c-status); }
-.b-text { color: var(--c-text); }
+.b-input { color: var(--c-status); }
+.b-output { color: var(--c-text); }
 .b-thinking { color: var(--c-thinking); }
 .b-tool_use { color: var(--c-tool_use); }
 .b-tool_result { color: var(--c-tool_result); }

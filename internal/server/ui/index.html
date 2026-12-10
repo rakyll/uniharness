@@ -52,14 +52,7 @@
         <div class="box">
           <textarea id="input" rows="1" placeholder="Message an agent"></textarea>
           <div id="options" class="options" hidden>
-            <input id="session-id" placeholder="Session id (optional)" autocomplete="off" spellcheck="false">
-            <!-- TODO(ui): let the user choose the model from a list per agent
-                 instead of typing its name. Needs a list of models on each
-                 entry of GET /v1/agents: `agy models` and the `model/list`
-                 call of `codex app-server` can supply it; Claude Code has
-                 no listing, so it needs a fixed list. Keep a way to type a
-                 custom name, and reset the choice when the agent changes. -->
-            <input id="model" placeholder="Model (optional)" autocomplete="off" spellcheck="false">
+            <input id="session-id" placeholder="Session UUID (optional)" autocomplete="off" spellcheck="false">
           </div>
           <div class="row">
             <div id="new-controls" class="controls">
@@ -73,15 +66,15 @@
                   <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/>
                 </svg>
                 <select id="permission-mode" aria-label="Permissions">
-                  <option value="ask" selected>Ask me</option>
-                  <option value="accept_edits">Accept edits</option>
-                  <option value="bypass">Bypass</option>
+                  <option value="PERMISSION_MODE_ASK" selected>Ask me</option>
+                  <option value="PERMISSION_MODE_ACCEPT_EDITS">Accept edits</option>
+                  <option value="PERMISSION_MODE_BYPASS">Bypass</option>
                 </select>
               </label>
               <button id="options-toggle" type="button" class="ghost small">Options</button>
             </div>
             <span class="spacer"></span>
-            <button id="copy-curl" type="button" class="ghost small" title="Copy this request as a curl command">curl</button>
+            <button id="copy-curl" type="button" class="ghost small" title="Copy this request as a grpcurl command">grpcurl</button>
             <button id="compact" type="button" class="ghost small filled" hidden
                     title="Compact the conversation to free up the agent's context window">Compact</button>
             <button id="send" type="submit" class="send" aria-label="Send">↑</button>

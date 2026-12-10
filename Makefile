@@ -1,4 +1,4 @@
-.PHONY: install test vet serve run docker-build docker
+.PHONY: install proto test vet serve run docker-build docker
 
 # Flags for `make serve` and `make docker`, e.g. `make serve FLAGS="-workdir ~/my-code -allow-bypass"`.
 FLAGS ?=
@@ -8,6 +8,9 @@ DOCKER_FLAGS ?=
 
 install:
 	go install ./cmd/uniharness
+
+proto:
+	protoc --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative api/v1alpha1/agent_service.proto
 
 test:
 	go test -race ./...
