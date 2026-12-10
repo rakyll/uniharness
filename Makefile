@@ -2,12 +2,12 @@
 
 # Flags for `make serve` and `make docker`, e.g. `make serve FLAGS="-workdir ~/my-code -allow-bypass"`.
 FLAGS ?=
-IMAGE ?= openh
+IMAGE ?= uniharness
 WORKDIR ?= $(CURDIR)
 DOCKER_FLAGS ?=
 
 install:
-	go install ./cmd/openh
+	go install ./cmd/uniharness
 
 test:
 	go test -race ./...
@@ -17,7 +17,7 @@ vet:
 
 # Build and start the server; the web UI is at http://127.0.0.1:7777/ui/ by default.
 serve:
-	go run ./cmd/openh $(FLAGS)
+	go run ./cmd/uniharness $(FLAGS)
 
 run: serve
 

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/uniharness/internal/harness"
 )
 
 // store persists sessions on disk, one directory per session:

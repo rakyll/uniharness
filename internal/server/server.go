@@ -1,4 +1,4 @@
-// Package server exposes openh's session-based HTTP API.
+// Package server exposes uniharness's session-based HTTP API.
 package server
 
 import (
@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
-	"github.com/rakyll/openh/internal/session"
+	"github.com/rakyll/uniharness/internal/harness"
+	"github.com/rakyll/uniharness/internal/session"
 )
 
 // Version is reported by the health endpoint.
@@ -28,7 +28,7 @@ type Config struct {
 	Logger     *slog.Logger
 }
 
-// Server is the openh HTTP API.
+// Server is the uniharness HTTP API.
 type Server struct {
 	mgr     *session.Manager
 	log     *slog.Logger

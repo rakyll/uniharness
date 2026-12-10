@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/uniharness/internal/harness"
 )
 
 // fakeHarness echoes the input back, optionally blocking until released.

@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
-	"github.com/rakyll/openh/internal/session"
+	"github.com/rakyll/uniharness/internal/harness"
+	"github.com/rakyll/uniharness/internal/session"
 )
 
 type echoHarness struct{}

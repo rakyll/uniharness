@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/uniharness/internal/harness"
 )
 
 // liveHarness is a harness.Live fake. Its processes count their inputs and

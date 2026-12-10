@@ -1,5 +1,5 @@
 #!/bin/sh
-# Smoke test against a running openh server.
+# Smoke test against a running uniharness server.
 # Usage: scripts/smoke.sh [agent] [base_url]
 set -eu
 H=${1:-agy}

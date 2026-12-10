@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/uniharness/internal/harness"
 )
 
 // MaxHandoffBytes bounds the transcript given to an agent that takes over a

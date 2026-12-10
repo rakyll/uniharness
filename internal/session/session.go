@@ -1,4 +1,4 @@
-// Package session implements openh's session model: a long-lived
+// Package session implements uniharness's session model: a long-lived
 // conversation with one harness, bound to a working directory. Clients send
 // inputs to a session one at a time; the resulting events can be observed by
 // any number of subscribers.
@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/uniharness/internal/harness"
 )
 
 // Errors returned by the manager. The HTTP layer maps them onto status codes.
@@ -758,7 +758,7 @@ func (m *Manager) start(id, input string, sw *agentSwitch, compact bool) (*Pendi
 	}
 	if sw != nil && sw.h.Name() != s.h.Name() {
 		// The old agent's conversation cannot move: stop its process, forget
-		// its conversation and hand the new agent openh's record of it.
+		// its conversation and hand the new agent uniharness's record of it.
 		m.log.Info("session switched agent", "session", s.id, "from", s.h.Name(), "to", sw.h.Name())
 		m.stopProc(s.takeProcLocked())
 		s.h, s.model, s.nativeID, s.handoff = sw.h, sw.model, "", true
@@ -1046,7 +1046,7 @@ func (s *Session) approve(ctx context.Context, req harness.PermissionRequest) ha
 			s.publishPermissionLocked(EventPermissionResponse, id, "denied", "no answer before the input ended", req.Tool, nil)
 		}
 		s.mu.Unlock()
-		return harness.PermissionDecision{Message: "No answer from the openh client."}
+		return harness.PermissionDecision{Message: "No answer from the uniharness client."}
 	}
 }
 
@@ -1169,10 +1169,10 @@ func (m *Manager) restore() {
 		}
 		s.evFile = f
 		s.mu.Lock()
-		// An input that was running when openh stopped can't be resumed.
+		// An input that was running when uniharness stopped can't be resumed.
 		if s.last != nil && s.last.Status == ResultRunning {
 			now := time.Now().UTC()
-			s.last.Status, s.last.Error, s.last.FinishedAt = ResultFailed, "openh restarted", &now
+			s.last.Status, s.last.Error, s.last.FinishedAt = ResultFailed, "uniharness restarted", &now
 			s.publishStatusLocked(string(ResultFailed), s.last.Error, false, harness.Event{Type: EventStatus})
 			s.publishStatusLocked(string(StatusIdle), "", false, harness.Event{Type: EventStatus})
 			s.saveLocked()

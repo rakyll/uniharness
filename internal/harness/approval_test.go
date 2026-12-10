@@ -13,11 +13,11 @@ import (
 	"time"
 )
 
-// The test binary doubles as fake harness CLIs: when OPENH_FAKE is set it
+// The test binary doubles as fake harness CLIs: when UNIHARNESS_FAKE is set it
 // behaves like `claude` (stream-json control protocol), an ACP agent or
 // `codex app-server` instead of running tests.
 func TestMain(m *testing.M) {
-	switch os.Getenv("OPENH_FAKE") {
+	switch os.Getenv("UNIHARNESS_FAKE") {
 	case "claude":
 		fakeClaude()
 		os.Exit(0)
@@ -242,7 +242,7 @@ func fakeCodexApp() {
 }
 
 func TestCodexAskMode(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "codex")
+	t.Setenv("UNIHARNESS_FAKE", "codex")
 	c := &Codex{Path: os.Args[0]}
 	for _, tc := range []struct {
 		allow    bool
@@ -281,7 +281,7 @@ func TestCodexAskMode(t *testing.T) {
 }
 
 func TestCodexAskModeFailedTurn(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "codex")
+	t.Setenv("UNIHARNESS_FAKE", "codex")
 	c := &Codex{Path: os.Args[0]}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -298,7 +298,7 @@ func TestCodexAskModeFailedTurn(t *testing.T) {
 
 // One app server handles all inputs; usage is reported per input.
 func TestCodexProcessReuse(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "codex")
+	t.Setenv("UNIHARNESS_FAKE", "codex")
 	c := &Codex{Path: os.Args[0]}
 	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAsk,
 		Approve: func(context.Context, PermissionRequest) PermissionDecision { return PermissionDecision{Allow: true} }}
@@ -319,7 +319,7 @@ func TestCodexProcessReuse(t *testing.T) {
 }
 
 func TestClaudeAskMode(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "claude")
+	t.Setenv("UNIHARNESS_FAKE", "claude")
 	c := &Claude{Path: os.Args[0]}
 	for _, allow := range []bool{true, false} {
 		var asked PermissionRequest
@@ -348,7 +348,7 @@ func TestClaudeAskMode(t *testing.T) {
 }
 
 func TestACPAskMode(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "acp")
+	t.Setenv("UNIHARNESS_FAKE", "acp")
 	a := &Antigravity{Path: os.Args[0]}
 	for _, tc := range []struct {
 		allow    bool
@@ -384,7 +384,7 @@ func TestACPAskMode(t *testing.T) {
 }
 
 func TestAskModeDeniesWhenCanceled(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "acp")
+	t.Setenv("UNIHARNESS_FAKE", "acp")
 	a := &Antigravity{Path: os.Args[0]}
 	ctx, cancel := context.WithCancel(context.Background())
 	req := Request{Prompt: "x", WorkDir: t.TempDir(), PermissionMode: PermissionAsk,
@@ -408,7 +408,7 @@ func TestAskModeDeniesWhenCanceled(t *testing.T) {
 func TestACPAcceptEditsMode(t *testing.T) {
 	// Non-ask modes still run over ACP: the session mode is set first,
 	// thinking is streamed, and permission requests are denied.
-	t.Setenv("OPENH_FAKE", "acp")
+	t.Setenv("UNIHARNESS_FAKE", "acp")
 	a := &Antigravity{Path: os.Args[0]}
 	var evs []Event
 	req := Request{Prompt: "say hi", WorkDir: t.TempDir(), PermissionMode: PermissionAcceptEdits}
@@ -453,7 +453,7 @@ func sendAll(t *testing.T, p Process, req Request, inputs ...string) []string {
 }
 
 func TestClaudeProcessReuse(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "claude")
+	t.Setenv("UNIHARNESS_FAKE", "claude")
 	c := &Claude{Path: os.Args[0]}
 	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAsk,
 		Approve: func(context.Context, PermissionRequest) PermissionDecision { return PermissionDecision{Allow: true} }}
@@ -487,7 +487,7 @@ func TestClaudeProcessReuse(t *testing.T) {
 func TestClaudeProcessCancel(t *testing.T) {
 	defer func(d time.Duration) { waitDelay = d }(waitDelay)
 	waitDelay = 300 * time.Millisecond
-	t.Setenv("OPENH_FAKE", "claude")
+	t.Setenv("UNIHARNESS_FAKE", "claude")
 	c := &Claude{Path: os.Args[0]}
 	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAcceptEdits, Prompt: "hang"}
 	p, err := c.Start(req)
@@ -508,7 +508,7 @@ func TestClaudeProcessCancel(t *testing.T) {
 }
 
 func TestACPProcessReuse(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "acp")
+	t.Setenv("UNIHARNESS_FAKE", "acp")
 	a := &Antigravity{Path: os.Args[0]}
 	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAsk,
 		Approve: func(context.Context, PermissionRequest) PermissionDecision { return PermissionDecision{Allow: true} }}

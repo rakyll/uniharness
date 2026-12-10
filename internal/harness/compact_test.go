@@ -22,7 +22,7 @@ func TestCompact(t *testing.T) {
 		{"codex", &Codex{Path: os.Args[0]}, "accept:accept|compacted|turn 2 accept:accept"},
 	} {
 		t.Run(tc.fake, func(t *testing.T) {
-			t.Setenv("OPENH_FAKE", tc.fake)
+			t.Setenv("UNIHARNESS_FAKE", tc.fake)
 			req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAsk, Approve: allow}
 			p, err := tc.h.Start(req)
 			if err != nil {
@@ -54,7 +54,7 @@ func TestCompact(t *testing.T) {
 // TestCodexExecCompact: `codex exec` has no compact command, so sessions
 // that use it compact through the app server.
 func TestCodexExecCompact(t *testing.T) {
-	t.Setenv("OPENH_FAKE", "codex")
+	t.Setenv("UNIHARNESS_FAKE", "codex")
 	c := &Codex{Path: os.Args[0]}
 	req := Request{WorkDir: t.TempDir(), PermissionMode: PermissionAcceptEdits, NativeSessionID: "codex-thread"}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

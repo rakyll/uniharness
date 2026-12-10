@@ -7,7 +7,7 @@ import (
 )
 
 // codexAppParser drives `codex app-server`, Codex's JSON-RPC server over
-// stdio (one message per line, without the "jsonrpc" field). openh uses it
+// stdio (one message per line, without the "jsonrpc" field). uniharness uses it
 // for permission_mode "ask": unlike `codex exec`, it sends approval requests
 // to its client. The handshake runs once per process:
 //
@@ -15,7 +15,7 @@ import (
 //
 // and then every input is one turn/start call, which ends with a
 // turn/completed notification. A compaction is a thread/compact/start call,
-// which runs as a turn too. `codex exec` cannot compact, so openh uses the
+// which runs as a turn too. `codex exec` cannot compact, so uniharness uses the
 // app server for compactions in every permission mode.
 //
 // The server's approval requests are answered through Request.Approve.
@@ -67,7 +67,7 @@ type codexAppMessage struct {
 func (p *codexAppParser) attach(in *stdinWriter) {
 	p.in = in
 	p.call("initialize", map[string]any{
-		"clientInfo": map[string]any{"name": "openh", "title": "openh", "version": "1"},
+		"clientInfo": map[string]any{"name": "uniharness", "title": "uniharness", "version": "1"},
 	})
 }
 
@@ -223,7 +223,7 @@ func (p *codexAppParser) handleResponse(m codexAppMessage, raw json.RawMessage) 
 	return nil
 }
 
-// codexAppItem is a thread item, in the fields openh uses.
+// codexAppItem is a thread item, in the fields uniharness uses.
 type codexAppItem struct {
 	Type    string          `json:"type"`
 	ID      string          `json:"id"`
@@ -440,7 +440,7 @@ func (p *codexAppParser) handleServerRequest(m codexAppMessage) {
 		allow = map[string]any{"action": "accept", "content": map[string]any{}}
 	default:
 		_ = p.in.writeJSON(map[string]any{"id": m.ID, "error": map[string]any{
-			"code": -32601, "message": "method not supported by openh: " + m.Method}})
+			"code": -32601, "message": "method not supported by uniharness: " + m.Method}})
 		return
 	}
 	pr.Input, _ = json.Marshal(input)

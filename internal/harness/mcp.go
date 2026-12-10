@@ -62,7 +62,7 @@ func ValidateMCPServers(servers map[string]MCPServer, allowStdio bool) (map[stri
 		switch s.Type {
 		case MCPStdio:
 			if !allowStdio {
-				return nil, fmt.Errorf("mcp server %q: stdio servers are disabled on this server (start openh with -allow-mcp-stdio)", name)
+				return nil, fmt.Errorf("mcp server %q: stdio servers are disabled on this server (start uniharness with -allow-mcp-stdio)", name)
 			}
 			if s.Command == "" || s.URL != "" || len(s.Headers) > 0 {
 				return nil, fmt.Errorf("mcp server %q: stdio servers need command and must not set url/headers", name)

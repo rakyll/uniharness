@@ -1,8 +1,8 @@
-# openh API specification
+# uniharness API specification
 
 Version: v1 (server `0.1.0-dev`)
 
-openh exposes coding agents (Antigravity, Claude Code, Codex)
+uniharness exposes coding agents (Antigravity, Claude Code, Codex)
 through a session-based HTTP API. A **session** is a conversation with one
 agent in one working directory. Clients send **inputs** to a session; the
 agent processes one input at a time and its activity is published as
@@ -69,7 +69,7 @@ Errors use a single shape:
 
 ### `GET /healthz`
 
-Reports that openh is running, and with which settings.
+Reports that uniharness is running, and with which settings.
 
 ```json
 200 OK
@@ -169,7 +169,7 @@ session to that agent. The input is then handled by the new agent.
 {"input": "Review the change you see in the transcript", "agent": "codex"}
 ```
 
-- The new agent starts a conversation of its own. With this input openh gives
+- The new agent starts a conversation of its own. With this input uniharness gives
   it a **transcript** of the session, built from the session's retained
   [events](#events): every input, the tools the agent used and the agent's
   answer. The transcript is at most 64 KiB; the oldest inputs are left out
@@ -410,7 +410,7 @@ permission requests, publishes `status: closed` and removes the session.
 
 How each agent implements them:
 
-| openh | Antigravity | Claude Code | Codex |
+| uniharness | Antigravity | Claude Code | Codex |
 |---|---|---|---|
 | `ask` | ACP mode `default` | `--input-format stream-json --permission-prompt-tool stdio` | `codex app-server`, approval policy `untrusted`, sandbox `workspace-write` |
 | `accept_edits` | ACP mode `accept-edits` | `--permission-mode acceptEdits` | `--sandbox workspace-write` |
@@ -430,11 +430,11 @@ still send no thinking text, so no `thinking` events appear.
 
 In `permission_mode: "ask"`, when the agent asks to use a tool:
 
-1. The agent is paused. openh publishes a `permission_request` event and adds
+1. The agent is paused. uniharness publishes a `permission_request` event and adds
    the request to the session's `pending_permissions`.
 2. The client answers with
    [`POST /v1/sessions/{id}/permission`](#post-v1sessionsidpermission).
-3. openh publishes a `permission_response` event and the agent continues.
+3. uniharness publishes a `permission_response` event and the agent continues.
 
 If the input ends before the request is answered, the request is denied. On
 cancel or `-input-timeout`, a `permission_response` event with status
@@ -442,7 +442,7 @@ cancel or `-input-timeout`, a `permission_response` event with status
 `status: closed`.
 
 Rules configured in the agent's own CLI (for example Claude Code allow rules
-or hooks) apply first and may answer a prompt before it reaches openh.
+or hooks) apply first and may answer a prompt before it reaches uniharness.
 
 Inputs in `ask` mode should use `mode: "background"` or `"stream"`, so the
 client can answer while the input runs.
@@ -457,7 +457,7 @@ the server's environment (same names are overridden).
 - Rejected names, since they would run code regardless of permission mode:
   `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`,
   `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`.
-- Values are never returned or logged. Unless openh runs with
+- Values are never returned or logged. Unless uniharness runs with
   `-config-dir none`, they are stored in the session's files on disk (see
   [session lifecycle](#session-lifecycle)). Agents with shell access can read
   their own environment.
@@ -489,7 +489,7 @@ shape.
 - `stdio` servers run commands on the server and are rejected unless it runs
   with `-allow-mcp-stdio`.
 - The configuration is never returned; sessions only list server names.
-  Unless openh runs with `-config-dir none`, it is stored in the session's
+  Unless uniharness runs with `-config-dir none`, it is stored in the session's
   files on disk (see [session lifecycle](#session-lifecycle)).
 
 ## Events
@@ -517,7 +517,7 @@ Every event has the same envelope:
 | Field | Description |
 |---|---|
 | `seq` | Sequence number, increasing by one per session event. Used for resuming. |
-| `time` | When openh published the event |
+| `time` | When uniharness published the event |
 | `type` | Event type (below) |
 | `text` | Text of the event, depending on the type |
 | `tool` | Tool name, for tool and permission events |
@@ -601,17 +601,17 @@ data: {"seq":12,"time":"…","type":"text","text":"…","raw":{…}}
   conversation. Codex in the other modes starts a new process for every
   input.
 - Every session's agent works in the server's `-workdir` (default: the
-  directory openh was started in). Clients cannot choose another directory.
+  directory uniharness was started in). Clients cannot choose another directory.
 - Sessions are stored in the `sessions` directory of `-config-dir` (default
-  `~/.openh`), one directory per session holding `session.json` and the
+  `~/.uniharness`), one directory per session holding `session.json` and the
   event log `events.jsonl`, and are restored when the server starts. An
   input that was running when the server stopped ends as `canceled` (clean
-  shutdown) or `failed` with error `"openh restarted"` (crash). Deleting a
+  shutdown) or `failed` with error `"uniharness restarted"` (crash). Deleting a
   session removes its directory. With `-config-dir none`, sessions live in
   memory only.
 - Stored sessions that were created with another `-workdir` are not restored.
-  They stay on disk and come back when openh runs with that `-workdir` again.
-- Session files are readable only by the user running openh (directories
+  They stay on disk and come back when uniharness runs with that `-workdir` again.
+- Session files are readable only by the user running uniharness (directories
   `0700`, files `0600`); they include `env` values and MCP configuration.
 
 ## Limits

@@ -8,7 +8,7 @@ import (
 
 // acpParser drives an agent that speaks the Agent Client Protocol (ACP,
 // https://agentclientprotocol.com) over stdio: JSON-RPC 2.0, one message per
-// line. openh acts as the client. The handshake runs once per process,
+// line. uniharness acts as the client. The handshake runs once per process,
 // right after it starts (overlapping with the first input's arrival):
 //
 //	initialize → session/new (or session/resume → session/load) →
@@ -61,7 +61,7 @@ func (p *acpParser) attach(in *stdinWriter) {
 	p.in = in
 	p.call("initialize", map[string]any{
 		"protocolVersion": 1,
-		// openh does not offer file system or terminal access to the agent;
+		// uniharness does not offer file system or terminal access to the agent;
 		// the agent uses its own tools, gated by permission requests.
 		"clientCapabilities": map[string]any{
 			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
@@ -326,7 +326,7 @@ func (p *acpParser) handleUpdate(params, raw json.RawMessage) []Event {
 
 func (p *acpParser) handleAgentRequest(m acpMessage) {
 	if m.Method != "session/request_permission" {
-		p.replyError(m.ID, -32601, "method not supported by openh: "+m.Method)
+		p.replyError(m.ID, -32601, "method not supported by uniharness: "+m.Method)
 		return
 	}
 	var r struct {

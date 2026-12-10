@@ -2,7 +2,7 @@
 
 ## SPEC.md style
 
-SPEC.md is the contract for clients of the openh HTTP API. A reader should be
+SPEC.md is the contract for clients of the uniharness HTTP API. A reader should be
 able to write a client from it without reading the Go code. Describe what the
 API does now, not how it is implemented or how it used to work.
 
@@ -50,7 +50,7 @@ the same change.
 
 - Present tense, active voice, short declarative sentences: "Closes the
   session", "The stream ends after…".
-- The server is "openh"; the caller is "the client"; the CLI being wrapped is
+- The server is "uniharness"; the caller is "the client"; the CLI being wrapped is
   "the agent". Use the product names "Antigravity", "Claude Code" and "Codex"
   in prose and the ids `agy`, `claude`, `codex` in code, in that order.
 - Put everything a client types or receives in backticks: field names, values,

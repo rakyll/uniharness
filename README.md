@@ -1,12 +1,12 @@
-# openh
+# uniharness
 
-openh is a server that runs coding agents behind one HTTP API. It supports
+uniharness is a server that runs coding agents behind one HTTP API. It supports
 Antigravity, Claude Code and Codex.
 
 ## Install
 
 ```sh
-go install github.com/rakyll/openh/cmd/openh@latest
+go install github.com/rakyll/uniharness/cmd/uniharness@latest
 ```
 
 The agent CLIs (`agy`, `claude`, `codex`) must be installed and logged in.
@@ -14,10 +14,10 @@ The agent CLIs (`agy`, `claude`, `codex`) must be installed and logged in.
 ## Run
 
 ```sh
-openh -workdir ~/my-code
+uniharness -workdir ~/my-code
 ```
 
-openh listens on `127.0.0.1:7777`. Agents work in `-workdir`.
+uniharness listens on `127.0.0.1:7777`. Agents work in `-workdir`.
 
 Open http://127.0.0.1:7777/ui/ for a web UI: start sessions, chat with
 agents, watch their activity and approve permission requests.
@@ -61,7 +61,7 @@ See [SPEC.md](SPEC.md) for request fields, events, permissions and errors.
 | `-allow-bypass` | `false` | Allow `permission_mode: bypass` |
 | `-allow-mcp-stdio` | `false` | Allow stdio MCP servers |
 | `-input-timeout` | `30m` | Maximum time for one input |
-| `-config-dir` | `~/.openh` | Where openh keeps its files, such as sessions (`none` keeps them in memory) |
+| `-config-dir` | `~/.uniharness` | Where uniharness keeps its files, such as sessions (`none` keeps them in memory) |
 | `-agent-idle-timeout` | `10m` | Stop a session's agent process after it has been idle this long |
 | `-disallow-ui` | `false` | Do not serve the web UI |
 | `-tls-cert`, `-tls-key` | | Serve HTTPS |
@@ -70,11 +70,11 @@ See [SPEC.md](SPEC.md) for request fields, events, permissions and errors.
 ## Security
 
 The API has no authentication. Anyone who can reach it can run agents on your
-machine, so keep it on `127.0.0.1`. openh rejects requests from web pages.
+machine, so keep it on `127.0.0.1`. uniharness rejects requests from web pages.
 
 ## Demo
 
-[`scripts/demo.sh`](scripts/demo.sh) starts openh and walks through every
+[`scripts/demo.sh`](scripts/demo.sh) starts uniharness and walks through every
 feature with an installed agent.
 
 ## License

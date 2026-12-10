@@ -1,10 +1,10 @@
 "use strict";
 
-// openh web UI: a minimal chat that can show what happens inside a session.
+// uniharness web UI: a minimal chat that can show what happens inside a session.
 // Every turn carries its timings and token usage and expands into the
 // events behind it; the inspector shows the session's configuration, the
 // per-input timings and the full event log, including the agent's raw
-// output. Talks to the openh API on the same origin. All content is
+// output. Talks to the uniharness API on the same origin. All content is
 // rendered with textContent; nothing is ever inserted as HTML.
 
 const $ = (id) => document.getElementById(id);
@@ -14,10 +14,10 @@ const EVENT_TYPES = [
   "result", "error", "permission_request", "permission_response",
 ];
 const GROUPABLE = new Set(["text", "thinking"]);
-const STORAGE_KEY = "openh.sessions.v2";   // [{id, agent, title}] in localStorage
-const INSPECTOR_KEY = "openh.inspector.open";   // "1" open, "0" closed, unset: default
-const CURRENT_KEY = "openh.current";       // open session id, per tab
-const AGENT_KEY = "openh.agent";           // agent last picked in the composer
+const STORAGE_KEY = "uniharness.sessions.v2";   // [{id, agent, title}] in localStorage
+const INSPECTOR_KEY = "uniharness.inspector.open";   // "1" open, "0" closed, unset: default
+const CURRENT_KEY = "uniharness.current";       // open session id, per tab
+const AGENT_KEY = "uniharness.agent";           // agent last picked in the composer
 
 const state = {
   agents: {},              // name -> /v1/agents entry

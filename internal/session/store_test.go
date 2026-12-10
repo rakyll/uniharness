@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/uniharness/internal/harness"
 )
 
 func persistentManager(t *testing.T, root, dir string, h harness.Harness) *Manager {
@@ -130,7 +130,7 @@ func TestCrashDuringInputIsMarkedFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lr := s.Info().LastResult; lr.Status != ResultFailed || lr.Error != "openh restarted" || lr.FinishedAt == nil {
+	if lr := s.Info().LastResult; lr.Status != ResultFailed || lr.Error != "uniharness restarted" || lr.FinishedAt == nil {
 		t.Fatalf("last result = %+v", lr)
 	}
 }

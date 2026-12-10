@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rakyll/openh/internal/harness"
-	"github.com/rakyll/openh/internal/session"
+	"github.com/rakyll/uniharness/internal/harness"
+	"github.com/rakyll/uniharness/internal/session"
 )
 
 func TestUI(t *testing.T) {

@@ -50,10 +50,10 @@ func TestRunCommandCancel(t *testing.T) {
 }
 
 func TestRunCommandEnv(t *testing.T) {
-	t.Setenv("OPENH_TEST_SERVER_VAR", "server")
-	script := `printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s %s"}}\n' "$OPENH_TEST_SERVER_VAR" "$OPENH_TEST_SESSION_VAR"`
+	t.Setenv("UNIHARNESS_TEST_SERVER_VAR", "server")
+	script := `printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s %s"}}\n' "$UNIHARNESS_TEST_SERVER_VAR" "$UNIHARNESS_TEST_SESSION_VAR"`
 	res, err := runCommand(context.Background(), command{bin: "/bin/sh", args: []string{"-c", script},
-		env: map[string]string{"OPENH_TEST_SERVER_VAR": "overridden", "OPENH_TEST_SESSION_VAR": "session"}},
+		env: map[string]string{"UNIHARNESS_TEST_SERVER_VAR": "overridden", "UNIHARNESS_TEST_SESSION_VAR": "session"}},
 		&codexParser{}, func(Event) {})
 	if err != nil {
 		t.Fatal(err)

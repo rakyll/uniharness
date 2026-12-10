@@ -1,4 +1,4 @@
-// Command openh runs the Open Harness server: a session-based HTTP API in
+// Command uniharness runs the uniharness server: a session-based HTTP API in
 // front of popular coding agents (Claude Code, Codex, Antigravity).
 package main
 
@@ -17,14 +17,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rakyll/openh/internal/harness"
-	"github.com/rakyll/openh/internal/server"
-	"github.com/rakyll/openh/internal/session"
+	"github.com/rakyll/uniharness/internal/harness"
+	"github.com/rakyll/uniharness/internal/server"
+	"github.com/rakyll/uniharness/internal/session"
 )
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "openh:", err)
+		fmt.Fprintln(os.Stderr, "uniharness:", err)
 		os.Exit(1)
 	}
 }
@@ -37,7 +37,7 @@ func run() error {
 		allowStdio       = flag.Bool("allow-mcp-stdio", false, "allow sessions to configure stdio MCP servers (runs arbitrary local commands)")
 		agentIdleTimeout = flag.Duration("agent-idle-timeout", 10*time.Minute, "stop a session's agent process after it has been idle this long (it restarts on the next input)")
 		inputTimeout     = flag.Duration("input-timeout", 30*time.Minute, "maximum time an agent may spend on one input")
-		configDir        = flag.String("config-dir", "", `directory where openh keeps its files, such as sessions (default "~/.openh"; "none" keeps everything in memory)`)
+		configDir        = flag.String("config-dir", "", `directory where uniharness keeps its files, such as sessions (default "~/.uniharness"; "none" keeps everything in memory)`)
 		tlsCert          = flag.String("tls-cert", "", "TLS certificate file")
 		tlsKey           = flag.String("tls-key", "", "TLS key file")
 		claudeBin        = flag.String("claude-bin", "", "path to the claude binary (default: PATH lookup)")
@@ -73,7 +73,7 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("finding the config directory: %w (set -config-dir)", err)
 		}
-		*configDir = filepath.Join(home, ".openh")
+		*configDir = filepath.Join(home, ".uniharness")
 	}
 	sessionsDir := "" // in memory
 	if *configDir != "none" {
@@ -116,7 +116,7 @@ func run() error {
 
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("openh listening", "addr", *addr, "tls", useTLS, "workdir", mgr.WorkDir(), "version", server.Version)
+		log.Info("uniharness listening", "addr", *addr, "tls", useTLS, "workdir", mgr.WorkDir(), "version", server.Version)
 		if !*disallowUI {
 			log.Info("web UI", "url", uiURL(*addr, useTLS))
 		}

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rakyll/openh/internal/harness"
+	"github.com/rakyll/uniharness/internal/harness"
 )
 
 // otherHarness is a second fakeHarness, registered as "other".

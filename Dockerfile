@@ -6,7 +6,7 @@ WORKDIR /src
 COPY go.mod ./
 COPY . .
 
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/openh ./cmd/openh
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/uniharness ./cmd/uniharness
 
 FROM node:22-bookworm-slim
 
@@ -34,15 +34,15 @@ RUN set -eux; \
       npm cache clean --force; \
     fi
 
-COPY --from=builder /out/openh /usr/local/bin/openh
+COPY --from=builder /out/uniharness /usr/local/bin/uniharness
 
 # Run as a non-root user (Claude Code also requires non-root for bypass mode).
-RUN useradd -m -s /bin/bash openh \
-    && mkdir -p /workspace /home/openh/.openh \
-    && chown -R openh:openh /workspace /home/openh
+RUN useradd -m -s /bin/bash uniharness \
+    && mkdir -p /workspace /home/uniharness/.uniharness \
+    && chown -R uniharness:uniharness /workspace /home/uniharness
 
-USER openh
-ENV PATH="/home/openh/.local/bin:${PATH}"
+USER uniharness
+ENV PATH="/home/uniharness/.local/bin:${PATH}"
 
 RUN set -eux; \
     if [ "$INSTALL_AGY" = "1" ]; then \
@@ -57,4 +57,4 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
   CMD curl -fsS http://127.0.0.1:7777/healthz || exit 1
 
 # Publish only on loopback from the host (-p 127.0.0.1:7777:7777): the API has no auth.
-ENTRYPOINT ["openh", "-addr", "0.0.0.0:7777"]
+ENTRYPOINT ["uniharness", "-addr", "0.0.0.0:7777"]

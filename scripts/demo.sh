@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# demo.sh: a guided tour of the openh API.
+# demo.sh: a guided tour of the uniharness API.
 #
-# By default it installs openh (go install), starts it on a random local port with a
+# By default it installs uniharness (go install), starts it on a random local port with a
 # throwaway workdir, runs every feature against a real agent, and
 # shuts it down again.
 #
@@ -51,18 +51,18 @@ for line in sys.stdin:
 
 # ---- server --------------------------------------------------------------------
 if [ -z "${BASE:-}" ]; then
-	step "Starting openh"
-	ROOT=$(mktemp -d /tmp/openh-demo.XXXXXX)
+	step "Starting uniharness"
+	ROOT=$(mktemp -d /tmp/uniharness-demo.XXXXXX)
 	PORT=$((20000 + RANDOM % 20000))
 	BASE=http://127.0.0.1:$PORT
-	go install ./cmd/openh
+	go install ./cmd/uniharness
 	GOBIN=$(go env GOBIN)
-	OPENH=${GOBIN:-$(go env GOPATH)/bin}/openh
-	"$OPENH" -addr 127.0.0.1:$PORT -workdir "$ROOT" -config-dir none -allow-mcp-stdio 2>"$ROOT/.openh.log" &
+	UNIHARNESS=${GOBIN:-$(go env GOPATH)/bin}/uniharness
+	"$UNIHARNESS" -addr 127.0.0.1:$PORT -workdir "$ROOT" -config-dir none -allow-mcp-stdio 2>"$ROOT/.uniharness.log" &
 	SERVER_PID=$!
 	trap 'kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$ROOT"' EXIT
 	for _ in $(seq 50); do curl -sf "$BASE/healthz" >/dev/null && break; sleep 0.1; done
-	note "openh -addr 127.0.0.1:$PORT -workdir $ROOT -config-dir none -allow-mcp-stdio   (log: $ROOT/.openh.log)"
+	note "uniharness -addr 127.0.0.1:$PORT -workdir $ROOT -config-dir none -allow-mcp-stdio   (log: $ROOT/.uniharness.log)"
 else
 	:
 	ROOT=""
@@ -95,7 +95,7 @@ fi
 note "Using agent: $AGENT"
 
 # ---- 3. sessions -------------------------------------------------------------------
-step "4. The first input creates the session (no id given, so openh generates a UUID)"
+step "4. The first input creates the session (no id given, so uniharness generates a UUID)"
 OUT=$(api POST /v1/sessions "{\"agent\":\"$AGENT\",\"permission_mode\":\"accept_edits\",\"input\":\"Remember the number 42. Reply with just OK.\"}")
 echo "$OUT"
 SID=$(echo "$OUT" | sed '$d' | json session_id)
@@ -149,10 +149,10 @@ api DELETE /v1/sessions/demo-build-42 >/dev/null
 
 # ---- 4. MCP ------------------------------------------------------------------------
 step "15. Per-session MCP servers, set on the first input"
-MCP="{\"openhtest\":{\"command\":\"python3\",\"args\":[\"$REPO/scripts/testdata/mcp_echo_server.py\"]}}"
+MCP="{\"uniharnesstest\":{\"command\":\"python3\",\"args\":[\"$REPO/scripts/testdata/mcp_echo_server.py\"]}}"
 note "Without a permission_mode the session asks before each tool call, so the input runs"
 note "in background mode and the demo allows the MCP tool call (step 16 covers approvals)."
-OUT=$(api POST /v1/sessions "{\"agent\":\"$AGENT\",\"mcp_servers\":$MCP,\"mode\":\"background\",\"input\":\"Call the secret_word tool from the openhtest MCP server and reply with exactly what it returns.\"}")
+OUT=$(api POST /v1/sessions "{\"agent\":\"$AGENT\",\"mcp_servers\":$MCP,\"mode\":\"background\",\"input\":\"Call the secret_word tool from the uniharnesstest MCP server and reply with exactly what it returns.\"}")
 echo "$OUT" | grep -E '"(session_id|status|error|code|message)"|HTTP'
 MSID=$(echo "$OUT" | sed '$d' | json session_id)
 if [ -n "$MSID" ]; then
@@ -199,7 +199,7 @@ if [ "$REQ" != "-" ] && [ -n "$REQ" ]; then
 	show "curl -N /v1/sessions/demo-approvals/events   # permission events"
 	curl -sSN --max-time 2 "$BASE/v1/sessions/demo-approvals/events" 2>/dev/null | sse | grep -E 'permission|status' || true
 else
-	note "No permission prompt reached openh (the CLI's own rules or hooks may have answered it)."
+	note "No permission prompt reached uniharness (the CLI's own rules or hooks may have answered it)."
 fi
 api DELETE /v1/sessions/demo-approvals >/dev/null
 

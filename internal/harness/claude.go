@@ -97,7 +97,7 @@ func writeTempJSON(servers map[string]MCPServer) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
-	f, err := os.CreateTemp("", "openh-mcp-*.json") // created with mode 0600
+	f, err := os.CreateTemp("", "uniharness-mcp-*.json") // created with mode 0600
 	if err != nil {
 		return "", nil, err
 	}
@@ -181,7 +181,7 @@ func (p *claudeParser) handleControl(line []byte) {
 			}
 			decision = map[string]any{"behavior": "allow", "updatedInput": input}
 		} else if d.Message == "" {
-			decision["message"] = "Permission denied by the openh client."
+			decision["message"] = "Permission denied by the uniharness client."
 		}
 		respond(map[string]any{"subtype": "success", "request_id": c.RequestID, "response": decision})
 	}()

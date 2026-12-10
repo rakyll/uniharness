@@ -1,3 +1,3 @@
-module github.com/rakyll/openh
+module github.com/rakyll/uniharness
 
 go 1.24
