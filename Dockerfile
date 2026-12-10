@@ -53,8 +53,5 @@ WORKDIR /workspace
 
 EXPOSE 7777
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/7777' || exit 1
-
 # Publish only on loopback from the host (-p 127.0.0.1:7777:7777): the API has no auth.
 ENTRYPOINT ["uniharness", "-addr", "0.0.0.0:7777"]
