@@ -5,7 +5,6 @@ coverage.out
 Dockerfile
 .dockerignore
 README.md
-SPEC.md
 AGENTS.md
 Makefile
 scripts/

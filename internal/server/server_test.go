@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -615,5 +616,29 @@ func TestUIBridgeListsAndSelectsAgents(t *testing.T) {
 	})
 	if evs[2].GetOutput().GetText() != "claude:next" {
 		t.Fatalf("follow-up output = %q, want claude:next", evs[2].GetOutput().GetText())
+	}
+
+	// Switch agent via the x-agent incoming gRPC metadata header.
+	codexCtx := metadata.AppendToOutgoingContext(ctx, "x-agent", "codex")
+	if _, err := client.Send(codexCtx, &v1alpha1.SendRequest{SessionId: id, Input: &v1alpha1.InputEvent{Text: "switched"}}); err != nil {
+		t.Fatal(err)
+	}
+	evs = recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
+		return ev.GetStatus().GetStatus() == v1alpha1.Status_STATUS_IDLE
+	})
+	if !strings.HasPrefix(evs[2].GetOutput().GetText(), "codex:") {
+		t.Fatalf("switched output = %q, want codex prefix", evs[2].GetOutput().GetText())
+	}
+
+	// Reject blank, duplicate, and unknown x-agent metadata values.
+	for name, md := range map[string]metadata.MD{
+		"blank":     metadata.Pairs("x-agent", " "),
+		"duplicate": metadata.Pairs("x-agent", "agy", "x-agent", "claude"),
+		"unknown":   metadata.Pairs("x-agent", "gpt"),
+	} {
+		callCtx := metadata.NewOutgoingContext(ctx, md)
+		if _, err := client.Send(callCtx, &v1alpha1.SendRequest{Input: &v1alpha1.InputEvent{Text: "hi"}}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("x-agent %s = %v, want InvalidArgument", name, err)
+		}
 	}
 }

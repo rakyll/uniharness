@@ -30,8 +30,8 @@ Open http://127.0.0.1:7777/ui/ for an embedded web UI backed by a private
 ## Use
 
 ```sh
-# Send an input. The first input creates a session and returns immediately:
-grpcurl -plaintext -import-path api/v1alpha1 -proto agent_service.proto \
+# Send an input. Pass -H 'x-agent: …' (agy, claude or codex) to override -agent:
+grpcurl -plaintext -H 'x-agent: claude' -import-path api/v1alpha1 -proto agent_service.proto \
   -d '{"input":{"text":"Summarize this repo"},"permission_mode":"PERMISSION_MODE_ACCEPT_EDITS"}' \
   127.0.0.1:7777 ax.v1alpha1.AgentService/Send
 
@@ -54,7 +54,6 @@ grpcurl -plaintext -import-path api/v1alpha1 -proto agent_service.proto \
 | `DeleteSession` | Close and remove the session |
 
 Standard gRPC health checking (`grpc.health.v1.Health`) is also registered.
-See [SPEC.md](SPEC.md) for server behavior, limits and agent details.
 
 ## Flags
 

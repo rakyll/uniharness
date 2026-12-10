@@ -960,10 +960,11 @@ function sendBody() {
 }
 
 function grpcurl() {
-  const { agent: _, ...protoBody } = sendBody();
+  const { agent, ...protoBody } = sendBody();
   const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
   const tls = location.protocol === "https:" ? "" : "-plaintext ";
-  return `grpcurl ${tls}-import-path api/v1alpha1 -proto agent_service.proto -d ${q(JSON.stringify(protoBody))} ${q(location.host)} ax.v1alpha1.AgentService/Send`;
+  const hdr = agent ? `-H ${q(`x-agent: ${agent}`)} ` : "";
+  return `grpcurl ${tls}${hdr}-import-path api/v1alpha1 -proto agent_service.proto -d ${q(JSON.stringify(protoBody))} ${q(location.host)} ax.v1alpha1.AgentService/Send`;
 }
 
 async function submit(ev) {
