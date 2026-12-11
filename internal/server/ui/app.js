@@ -15,6 +15,7 @@ const STORAGE_KEY = "uniharness.sessions.v2";     // [{id, title}] in localStora
 const INSPECTOR_KEY = "uniharness.inspector.open"; // "1" open, "0" closed, unset: default
 const CURRENT_KEY = "uniharness.current";          // open session id, per tab
 const AGENT_KEY = "uniharness.agent";              // agent last picked in the composer
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 const state = {
   meta: null,              // GET /ui/api/meta
@@ -31,7 +32,13 @@ const state = {
   thinking: null,          // thinking block being streamed
   tools: new Map(),        // call_id -> tool <details> element
   turnAgent: null,         // agent of the latest input, to mark switches
+  turnBody: null,          // steps of the turn being rendered; null appends to the thread
   permissions: new Map(),  // permission id -> card
+  pending: new Set(),      // permission ids waiting for an answer
+  activity: "",            // what the agent is doing, for the "now" line
+  runStart: 0,             // when the current run started (ms)
+  runAgent: "",            // agent of the current run
+  doneUnseen: false,       // a run finished while the tab was in the background
   queues: new Map(),       // session id -> SendRequest bodies waiting for idle
   flushing: false,         // a queued request is being sent
   list: { last: null },    // inspector event list (incrementally grouped)
@@ -46,6 +53,11 @@ function el(tag, className, text) {
   if (className) e.className = className;
   if (text !== undefined && text !== null) e.textContent = text;
   return e;
+}
+
+function elapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 async function api(method, path, body) {
@@ -163,13 +175,22 @@ async function loadMeta() {
     $("workdir").hidden = !m.workdir;
     select.replaceChildren();
     list.replaceChildren();
+    $("agent-switch").replaceChildren();
     for (const a of m.agents || []) {
       state.agents[a.name] = a;
-      const opt = el("option", "", a.available ? a.display_name : `${a.display_name} (not installed)`);
+      const opt = el("option", "", a.display_name);
       opt.value = a.name;
       opt.disabled = !a.available;
       select.appendChild(opt);
-      const row = el("div", a.available ? "on" : "off", a.display_name);
+      const pick = el("button", "agent-btn", a.display_name);
+      pick.type = "button";
+      pick.dataset.agent = a.name;
+      pick.disabled = !a.available;
+      pick.addEventListener("click", () => setAgent(a.name));
+      $("agent-switch").appendChild(pick);
+      const row = el("div", a.available ? "on" : "off");
+      row.dataset.agent = a.name;
+      row.append(el("span", "agent-label", a.display_name), el("span", "agent-state", a.available ? "ready" : "not installed"));
       row.title = `${a.name}\n${a.binary || "not installed"}`;
       list.appendChild(row);
     }
@@ -189,12 +210,48 @@ function pickDefaultAgent() {
   const last = usable.find((o) => o.value === localStorage.getItem(AGENT_KEY));
   const def = usable.find((o) => state.meta && o.value === state.meta.default_agent);
   if (last || def || usable[0]) select.value = (last || def || usable[0]).value;
+  syncAgent();
+}
+
+// setAgent is the user picking an agent in the composer or the palette.
+function setAgent(name) {
+  $("agent").value = name;
+  localStorage.setItem(AGENT_KEY, name);
+  syncAgent();
+  $("input").focus();
+}
+
+// syncAgent shows the picked agent in the switch and tints the page with it.
+function syncAgent() {
+  const picked = $("agent").value;
+  document.body.dataset.agent = picked;
+  for (const b of $("agent-switch").children) {
+    const on = b.dataset.agent === picked;
+    const name = agentName(b.dataset.agent);
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+    b.title = b.disabled ? `${name} is not installed`
+      : on ? name
+      : state.id ? `Hand the next message to ${name}. It takes over with the conversation so far.`
+      : `Work with ${name}`;
+  }
 }
 
 function syncPermissionMode(mode = state.permissionChoice) {
   const picker = $("permission-mode");
   picker.value = mode;
-  picker.parentElement.dataset.mode = stripEnum(picker.value, "PERMISSION_MODE_");
+  $("mode-switch").dataset.mode = stripEnum(picker.value, "PERMISSION_MODE_");
+  for (const b of $("mode-switch").querySelectorAll(".mode-btn")) {
+    const on = b.dataset.mode === picker.value;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+}
+
+function pickMode(mode) {
+  const picker = $("permission-mode");
+  picker.value = mode;
+  picker.dispatchEvent(new Event("change"));
 }
 
 function agentName(id) {
@@ -202,13 +259,10 @@ function agentName(id) {
 }
 
 function showSessionControls(open) {
-  $("new-controls").hidden = false;
-  $("permission-mode").parentElement.hidden = false;
   $("options-toggle").hidden = open;
   if (open) $("options").hidden = true;
   setCompactButton();
-  $("agent").parentElement.title = open ? "Agent for the next message. Another agent takes over with the conversation so far." : "Agent";
-  $("permission-mode").parentElement.title = open ? "Permissions for the next message." : "Permissions";
+  syncAgent();
 }
 
 function knownSessions() {
@@ -255,6 +309,8 @@ function renderSessions() {
     b.appendChild(el("span", "s-title", s.title || s.id));
     b.addEventListener("click", () => openSession(s.id));
     const li = el("li", s.id === state.id ? "active" : "");
+    li.dataset.agent = s.agent || "";
+    if (s.id === state.id && state.status === "running") li.classList.add("running");
     li.append(b, deleteButton(s.id));
     list.appendChild(li);
   }
@@ -271,7 +327,11 @@ function resetView() {
   state.thinking = null;
   state.tools.clear();
   state.turnAgent = null;
+  state.turnBody = null;
   state.permissions.clear();
+  state.pending.clear();
+  state.activity = "";
+  state.doneUnseen = false;
   state.list = { last: null };
   state.typeCounts = {};
   renderTypeFilter();
@@ -299,6 +359,7 @@ function newSession() {
   renderInfo();
   setSendButton();
   renderSessions();
+  updateTitle();
   $("input").disabled = false;
   $("input").focus();
 }
@@ -315,13 +376,14 @@ async function openSession(id) {
   resetView();
   state.id = id;
   state.info = info;
-  rememberSession({ id });
+  rememberSession(info.agent ? { id, agent: info.agent } : { id });
   sessionStorage.setItem(CURRENT_KEY, id);
 
   $("main").classList.remove("fresh");
   $("welcome").hidden = true;
   showSessionControls(true);
   if (info.agent) $("agent").value = info.agent;
+  syncAgent();
   renderQueue();
   renderInfo();
   setStatus(stripEnum(info.state, "SESSION_STATE_"));
@@ -375,8 +437,13 @@ async function compact() {
 }
 
 function setStatus(status) {
+  if (state.status === "running" && status === "idle" && document.hidden) state.doneUnseen = true;
+  if (status !== "running") state.pending.clear();
+  const changed = state.status !== status;
   state.status = status;
   showLoading(status === "running");
+  if (changed) renderSessions();
+  updateTitle();
   $("input").disabled = status === "closed";
   $("input").placeholder = status === "running" ? "Queue a message for when the agent is done" : "Message an agent";
   setSendButton();
@@ -389,14 +456,50 @@ function setStatus(status) {
   if (status === "idle") setTimeout(sendQueued, 150);
 }
 
+// The "now" line above the message box says what the agent is doing, in
+// words, and for how long.
+let nowTimer = null;
 function showLoading(on) {
-  const bar = $("loading");
-  if (bar.hidden === !on) return;
-  bar.hidden = !on;
-  if (on) {
-    const s = $("scroll");
-    if (s.scrollHeight - s.scrollTop - s.clientHeight < 160) s.scrollTop = s.scrollHeight;
+  $("now").hidden = !on;
+  clearInterval(nowTimer);
+  nowTimer = on ? setInterval(renderNow, 1000) : null;
+  if (on) renderNow();
+}
+
+function renderNow() {
+  const waiting = state.pending.size > 0;
+  const agent = state.runAgent || (state.info && state.info.agent) || "";
+  $("now").classList.toggle("waiting", waiting);
+  $("now").dataset.agent = agent;
+  $("now-agent").textContent = agentName(agent) || "The agent";
+  $("now-text").textContent = waiting ? `needs your OK · ${MOD} ⏎ to allow` : state.activity || "is working";
+  $("now-time").textContent = state.runStart ? elapsed(Date.now() - state.runStart) : "";
+}
+
+function noteActivity(e) {
+  const p = e.payload;
+  switch (e.type) {
+    case "state":
+      if (stripEnum(p.state, "SESSION_STATE_") !== "running") return;
+      state.runStart = Date.parse(e.time) || Date.now();
+      state.runAgent = e.agent || (state.info && state.info.agent) || "";
+      state.activity = p.compaction ? "is compacting the conversation" : "is getting started";
+      break;
+    case "thinking": state.activity = "is thinking"; break;
+    case "output": state.activity = "is writing"; break;
+    case "tool_use": state.activity = `is using ${p.tool || "a tool"}${p.text ? " · " + clip(p.text, 70) : ""}`; break;
+    case "tool_result": state.activity = "is looking at the result"; break;
+    case "permission_response": state.activity = "is carrying on"; break;
+    default: return;
   }
+  if (!$("now").hidden) renderNow();
+}
+
+// The tab title tells a human who looked away whether to come back.
+function updateTitle() {
+  const s = state.id && knownSessions().find((x) => x.id === state.id);
+  const mark = state.pending.size ? "● Needs you" : state.status === "running" ? "◌ Working" : state.doneUnseen ? "✓ Done" : "";
+  document.title = [mark, s && s.title ? clip(s.title, 40) : "", "uniharness"].filter(Boolean).join(" · ");
 }
 
 function setSendButton() {
@@ -429,6 +532,7 @@ function accept(raw) {
   $("ev-count").textContent = String(state.events.length);
   const turn = trackTurn(e);
   render(e);
+  noteActivity(e);
   if (turn) renderTurnMeta(turn);
   addListRow(e);
   if (e.type === "state") {
@@ -512,6 +616,7 @@ function trackTurn(e) {
       const turn = { n: state.turns.length + 1, agent, input: "", start: t, ttfe: null, ttft: null,
         total: null, status: "running", usage: null, error: "", events: [e], meta: null, open: false };
       state.turns.push(turn);
+      buildTurn(turn);
       return turn;
     }
     const turn = state.turns[state.turns.length - 1];
@@ -522,6 +627,7 @@ function trackTurn(e) {
       turn.error = e.payload.error || "";
       turn.status = turn.error ? (turn.error === "canceled" ? "canceled" : "failed") : "completed";
       turn.usage = e.payload.usage || null;
+      turn.live = Date.now() - t < 5000;
     }
     renderInputs();
     return turn;
@@ -539,35 +645,79 @@ function trackTurn(e) {
   return turn;
 }
 
-function renderTurnMeta(turn) {
-  if (!turn.meta) {
-    const box = el("div", "turn-meta");
-    const line = el("button", "meta-line");
-    line.type = "button";
-    line.addEventListener("click", () => {
-      turn.open = !turn.open;
-      renderTurnMeta(turn);
-    });
-    box.append(line, el("div", "timeline"));
-    turn.meta = append(box);
+// buildTurn adds a turn to the thread: the ask as a headline, then the agent's
+// work hanging from a line in the agent's colour.
+function buildTurn(turn) {
+  const prev = state.turns[state.turns.length - 2];
+  const sec = el("section", "turn");
+  sec.dataset.agent = turn.agent;
+  turn.ask = el("h2", "ask");
+  const who = el("div", "who");
+  who.append(el("span", "line-start"), el("span", "who-name", agentName(turn.agent) || "Agent"));
+  if (prev && prev.agent && turn.agent && prev.agent !== turn.agent) {
+    who.append(el("span", "handoff", `picked up from ${agentName(prev.agent)}`));
   }
-  const latest = turn === state.turns[state.turns.length - 1];
-  if (latest && turn.meta.nextSibling) $("transcript").appendChild(turn.meta);
-  const line = turn.meta.firstChild;
+  turn.line = el("button", "meta-line");
+  turn.line.type = "button";
+  turn.line.title = "Show the events behind this turn";
+  turn.line.addEventListener("click", () => {
+    turn.open = !turn.open;
+    renderTurnMeta(turn);
+  });
+  who.append(turn.line);
+  turn.ribbon = el("div", "ribbon");
+  turn.timeline = el("div", "timeline");
+  turn.body = el("div", "steps");
+  const work = el("div", "work");
+  work.append(who, turn.ribbon, turn.timeline, turn.body);
+  sec.append(turn.ask, work);
+  turn.meta = sec;
+  state.turnBody = null;
+  append(sec);
+  state.turnBody = turn.body;
+}
+
+function renderTurnMeta(turn) {
+  if (!turn.meta) return;
   const parts = [];
   if (turn.status === "running") parts.push("working");
-  else parts.push(dur(turn.total));
+  else parts.push(turn.status === "completed" ? dur(turn.total) : `${turn.status} after ${dur(turn.total)}`);
   if (turn.ttft !== null) parts.push(`first token ${dur(turn.ttft)}`);
   else if (turn.ttfe !== null) parts.push(`first event ${dur(turn.ttfe)}`);
   if (turn.usage) parts.push(`${Number(turn.usage.input_tokens || 0)} → ${Number(turn.usage.output_tokens || 0)} tokens`);
-  parts.push(`${turn.events.length} events`);
-  if (turn.agent) line.replaceChildren(el("span", "meta-agent", agentName(turn.agent)), ` · ${parts.join(" · ")}`);
-  else line.textContent = parts.join(" · ");
-  line.className = `meta-line st-${turn.status}${turn.open ? " open" : ""}`;
-  line.title = "Show the events behind this turn";
-  const tl = turn.meta.lastChild;
-  tl.hidden = !turn.open;
-  if (turn.open) tl.replaceChildren(...group(turn.events).map((g) => eventRow(g, turn.start)));
+  turn.line.textContent = parts.join(" · ");
+  turn.line.className = `meta-line st-${turn.status}${turn.open ? " open" : ""}`;
+  turn.meta.dataset.status = turn.status;
+  if (turn.status === "completed" && turn.live) turn.meta.classList.add("landed");
+  turn.timeline.hidden = !turn.open;
+  if (turn.open) turn.timeline.replaceChildren(...group(turn.events).map((g) => eventRow(g, turn.start)));
+  ribbons.add(turn);
+  if (ribbons.size === 1) requestAnimationFrame(flushRibbons);
+}
+
+// The ribbon is the turn at a glance: one segment per stretch of thinking,
+// writing, tool use or waiting, as wide as the time it took.
+const ribbons = new Set();
+function flushRibbons() {
+  for (const turn of ribbons) {
+    const groups = group(turn.events.filter((e, i) => e.type !== "input" && (e.type !== "state" || i === 0)));
+    const end = turn.total !== null ? turn.start + turn.total : Date.parse(turn.events[turn.events.length - 1].time);
+    const total = Math.max(end - turn.start, 1);
+    turn.ribbon.replaceChildren(...groups.map((g, i) => {
+      const from = Date.parse(g.events[0].time);
+      const to = i + 1 < groups.length ? Date.parse(groups[i + 1].events[0].time) : end;
+      const took = Math.max(to - from, 0);
+      const seg = el("button", `seg b-${g.type}`);
+      seg.type = "button";
+      seg.style.flexGrow = String(Math.max(took / total, 0.004));
+      const what = g.type === "state" ? "waiting for the agent" : [g.type, eventTool(g.events[0]), clip(g.text, 80)].filter(Boolean).join(" · ");
+      seg.title = `${what} · ${dur(took)}`;
+      seg.setAttribute("aria-label", seg.title);
+      seg.addEventListener("click", () => showDetail(g));
+      return seg;
+    }));
+  }
+  ribbons.clear();
 }
 
 // ---- transcript rendering ---------------------------------------------------
@@ -575,7 +725,7 @@ function renderTurnMeta(turn) {
 function append(node) {
   const s = $("scroll");
   const nearBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 120;
-  $("transcript").appendChild(node);
+  (state.turnBody || $("transcript")).appendChild(node);
   if (nearBottom) s.scrollTop = s.scrollHeight;
   return node;
 }
@@ -601,6 +751,13 @@ function flushAgentText() {
     if (Markdown.looksLikeMarkdown(text)) {
       msg.classList.add("md");
       msg.replaceChildren(Markdown.render(text));
+      for (const pre of msg.querySelectorAll("pre")) {
+        const code = pre.textContent;
+        const b = el("button", "copy-code", "copy");
+        b.type = "button";
+        b.addEventListener("click", () => copy(code, b));
+        pre.appendChild(b);
+      }
     } else {
       msg.classList.remove("md");
       msg.textContent = text;
@@ -621,9 +778,17 @@ function render(e) {
     case "state":
       renderStatus(e);
       break;
-    case "input":
-      append(el("div", "msg user", p.text || ""));
+    case "input": {
+      const turn = state.turns[state.turns.length - 1];
+      const text = p.text || "";
+      if (turn && turn.ask && turn.total === null && !turn.ask.textContent) {
+        turn.ask.textContent = text;
+        turn.ask.classList.toggle("long", text.length > 220 || text.split("\n").length > 3);
+      } else {
+        append(el("div", "msg user", text));
+      }
       break;
+    }
     case "output":
       state.thinking = null;
       setAgentText(agentMessage(), agentText(agentMessage()) + (p.text || ""));
@@ -676,14 +841,13 @@ function renderStatus(e) {
       state.thinking = null;
       finishTools();
       if (p.compaction) {
-        state.compactNote = append(el("div", "note", "Compacting the conversation…"));
+        state.turnBody = null;
+        state.compactNote = append(el("div", "note rule", "Compacting the conversation…"));
         break;
-      }
-      if (e.agent && state.turnAgent && e.agent !== state.turnAgent) {
-        append(el("div", "note switch", `Switched to ${agentName(e.agent)}`));
       }
       if (e.agent) {
         state.turnAgent = e.agent;
+        if (state.id) rememberSession({ id: state.id, agent: e.agent });
         renderQueue();
       }
       break;
@@ -703,7 +867,8 @@ function renderStatus(e) {
       break;
     case "closed":
       finishTools();
-      append(el("div", "note", "Session closed"));
+      state.turnBody = null;
+      append(el("div", "note rule", "Session closed"));
       break;
   }
 }
@@ -736,13 +901,26 @@ function renderPermission(req) {
   const actions = el("span", "actions");
   const deny = el("button", "", "Deny");
   const allow = el("button", "primary", "Allow");
+  allow.appendChild(el("kbd", "", `${MOD} ⏎`));
   allow.type = deny.type = "button";
   allow.addEventListener("click", () => answerPermission(req.id, "PERMISSION_DECISION_ALLOW", card));
   deny.addEventListener("click", () => answerPermission(req.id, "PERMISSION_DECISION_DENY", card));
   actions.append(deny, allow);
   card.appendChild(actions);
   state.permissions.set(req.id, card);
+  state.pending.add(req.id);
   append(card);
+  renderNow();
+  updateTitle();
+}
+
+// allowPending answers the oldest open permission request with "allow".
+function allowPending() {
+  for (const id of state.pending) {
+    const b = state.permissions.get(id) && state.permissions.get(id).querySelector("button.primary");
+    if (b && !b.disabled) b.click();
+    return;
+  }
 }
 
 function summarizeInput(input) {
@@ -765,6 +943,9 @@ async function answerPermission(id, decision, card) {
 
 function resolvePermission(id, status, message) {
   const card = state.permissions.get(id);
+  state.pending.delete(id);
+  renderNow();
+  updateTitle();
   if (!card) return;
   const actions = card.querySelector(".actions");
   if (actions) actions.remove();
@@ -1092,6 +1273,7 @@ function editQueued(body) {
   const draft = input.value.trim() ? input.value.replace(/\s+$/, "") + "\n\n" : "";
   input.value = draft + body.input.text;
   if (body.agent && state.agents[body.agent]) $("agent").value = body.agent;
+  syncAgent();
   if (body.permission_mode) syncPermissionMode(body.permission_mode);
   autoGrow();
   setSendButton();
@@ -1173,6 +1355,76 @@ function disarmDelete() {
   renderSessions();
 }
 
+// ---- command palette --------------------------------------------------------
+
+const palette = { items: [], at: 0 };
+
+function paletteCommands() {
+  const cmds = [{ label: "New session", hint: "Ctrl N", run: newSession }];
+  for (const a of Object.values(state.agents)) {
+    if (a.available && a.name !== $("agent").value) {
+      cmds.push({ label: `${state.id ? "Hand over to" : "Work with"} ${a.display_name}`, agent: a.name, run: () => setAgent(a.name) });
+    }
+  }
+  for (const [mode, label] of [["PERMISSION_MODE_ASK", "ask me before acting"],
+    ["PERMISSION_MODE_ACCEPT_EDITS", "accept edits without asking"], ["PERMISSION_MODE_BYPASS", "bypass every check"]]) {
+    if (mode !== $("permission-mode").value) cmds.push({ label: `Permissions: ${label}`, run: () => pickMode(mode) });
+  }
+  if (state.status === "running") cmds.push({ label: "Stop the agent", run: cancelInput });
+  if (state.id && state.status === "idle") cmds.push({ label: "Compact the conversation", run: compact });
+  cmds.push({ label: $("inspector").hidden ? "Open the inspector" : "Close the inspector", run: () => setInspector($("inspector").hidden) });
+  cmds.push({ label: "Copy this request as grpcurl", run: () => copy(grpcurl(), $("copy-curl")) });
+  for (const s of knownSessions()) {
+    if (s.id !== state.id) cmds.push({ label: s.title || s.id, hint: "session", agent: s.agent, session: true, run: () => openSession(s.id) });
+  }
+  return cmds;
+}
+
+function openPalette() {
+  $("palette").hidden = false;
+  $("palette-input").value = "";
+  renderPalette();
+  $("palette-input").focus();
+}
+
+function closePalette() {
+  if ($("palette").hidden) return;
+  $("palette").hidden = true;
+  $("input").focus();
+}
+
+function renderPalette() {
+  const q = $("palette-input").value.trim().toLowerCase();
+  palette.items = paletteCommands().filter((c) => c.label.toLowerCase().includes(q));
+  palette.at = Math.min(palette.at, Math.max(palette.items.length - 1, 0));
+  if (q === "") palette.at = 0;
+  const rows = palette.items.map((c, i) => {
+    const b = el("button", i === palette.at ? "active" : "");
+    b.type = "button";
+    if (c.agent) b.dataset.agent = c.agent;
+    b.append(el("span", "p-label", c.label));
+    if (c.hint) b.appendChild(el("span", "p-hint", c.hint));
+    b.addEventListener("click", () => runPalette(i));
+    b.addEventListener("mousemove", () => {
+      if (palette.at === i) return;
+      palette.at = i;
+      for (const [n, row] of [...$("palette-list").children].entries()) row.firstChild.classList.toggle("active", n === i);
+    });
+    const li = el("li");
+    li.appendChild(b);
+    return li;
+  });
+  $("palette-list").replaceChildren(...(rows.length ? rows : [el("li", "p-none", "Nothing matches")]));
+  const active = $("palette-list").querySelector(".active");
+  if (active) active.scrollIntoView({ block: "nearest" });
+}
+
+function runPalette(i) {
+  const cmd = palette.items[i];
+  closePalette();
+  if (cmd) cmd.run();
+}
+
 // ---- wiring -----------------------------------------------------------------
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -1181,7 +1433,6 @@ document.addEventListener("DOMContentLoaded", () => {
   setInspector(saved ? saved === "1" : window.matchMedia("(min-width: 1101px)").matches, false);
   $("composer").addEventListener("submit", submit);
   $("new-session").addEventListener("click", newSession);
-  $("agent").addEventListener("change", (ev) => { localStorage.setItem(AGENT_KEY, ev.target.value); });
   $("permission-mode").addEventListener("change", (ev) => {
     if (!state.id) state.permissionChoice = ev.target.value;
     syncPermissionMode(ev.target.value);
@@ -1191,7 +1442,54 @@ document.addEventListener("DOMContentLoaded", () => {
   $("copy-curl").addEventListener("click", (ev) => copy(grpcurl(), ev.currentTarget));
   $("inspector-toggle").addEventListener("click", () => setInspector($("inspector").hidden));
   $("inspector-close").addEventListener("click", () => setInspector(false));
+  const hour = new Date().getHours();
+  $("greeting").textContent = hour < 5 ? "Still up." : hour < 12 ? "Good morning." : hour < 18 ? "Good afternoon." : "Good evening.";
+  for (const b of document.querySelectorAll(".starter")) {
+    b.addEventListener("click", () => {
+      $("input").value = b.textContent;
+      autoGrow();
+      setSendButton();
+      $("input").focus();
+    });
+  }
+  for (const b of $("mode-switch").querySelectorAll(".mode-btn")) {
+    b.addEventListener("click", () => { pickMode(b.dataset.mode); $("input").focus(); });
+  }
+  $("palette-key").textContent = `${MOD} K`;
+  $("palette-open").addEventListener("click", openPalette);
+  $("palette").addEventListener("mousedown", (ev) => { if (ev.target === $("palette")) closePalette(); });
+  $("palette-input").addEventListener("input", renderPalette);
+  $("palette-input").addEventListener("keydown", (ev) => {
+    const n = palette.items.length;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (n) palette.at = (palette.at + (ev.key === "ArrowDown" ? 1 : n - 1)) % n;
+      renderPalette();
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      runPalette(palette.at);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closePalette();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.doneUnseen) {
+      state.doneUnseen = false;
+      updateTitle();
+    }
+  });
   document.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      if ($("palette").hidden) openPalette(); else closePalette();
+      return;
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && $("palette").hidden && state.pending.size && !$("input").value.trim()) {
+      ev.preventDefault();
+      allowPending();
+      return;
+    }
     if (ev.key === "Escape" && deleteArmed.id) disarmDelete();
     if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "n") {
       ev.preventDefault();
