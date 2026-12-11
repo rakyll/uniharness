@@ -2,10 +2,8 @@
 
 **One API in front of Antigravity, Claude Code and Codex.**
 
-uniharness is a server that exposes a coding agent behind the
-`ax.v1alpha1.AgentService` gRPC API (defined in
-[`api/v1alpha1/agent_service.proto`](api/v1alpha1/agent_service.proto)). It
-supports Antigravity, Claude Code and Codex.
+uniharness is a server that exposes a coding agent behind a single gRPC API.
+It supports Antigravity, Claude Code and Codex.
 
 It is a convenience layer for switching between coding agents and for
 building applications that do not depend on any one of them. Some agent
@@ -38,8 +36,8 @@ writing any code.
 
 ## Quick start
 
-Install uniharness. At least one agent CLI (`agy`, `claude` or `codex`) must
-be installed and logged in.
+Install uniharness. At least one of the agents' command-line tools must be
+installed and logged in.
 
 ```sh
 go install github.com/rakyll/uniharness/cmd/uniharness@latest
@@ -53,11 +51,13 @@ uniharness -workdir ~/my-code
 
 Then open http://127.0.0.1:7777/ui/ and send a message.
 
-uniharness listens on `127.0.0.1:7777` (h2c when TLS is unset; pass `-tls-cert`
-and `-tls-key` for TLS). Without `-agent`, it picks the first installed CLI in
-order (`agy`, `claude`, `codex`).
-
 ## API
+
+uniharness serves the `ax.v1alpha1.AgentService` gRPC API, defined in
+[`api/v1alpha1/agent_service.proto`](api/v1alpha1/agent_service.proto). It
+listens on `127.0.0.1:7777` (h2c when TLS is unset; pass `-tls-cert` and
+`-tls-key` for TLS). Without `-agent`, it picks the first installed agent CLI
+in order (`agy`, `claude`, `codex`).
 
 ```sh
 # Create a session (pass -H 'x-agent: …' for agy, claude or codex to override -agent):
@@ -80,8 +80,7 @@ grpcurl -plaintext -H 'x-agent: codex' -import-path api/v1alpha1 -proto agent_se
   127.0.0.1:7777 ax.v1alpha1.AgentService/Send
 ```
 
-Generate a client for your language from
-[`agent_service.proto`](api/v1alpha1/agent_service.proto); the Go client is in
+Generate a client for your language from the proto file; the Go client is in
 [`api/v1alpha1`](api/v1alpha1).
 
 ## RPCs
