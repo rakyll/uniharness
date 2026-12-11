@@ -1,8 +1,9 @@
 /* uniharness web UI.
 
    Ink on white sheets inside a quiet frame. A turn is the ask as a headline,
-   then the agent's work hanging from a line. The only colour is red, for
-   errors and for running without permission checks. */
+   then the agent's work hanging from a line. Colour is rare: it says what
+   kind of event something is (thinking, tool use, a permission request), and
+   red marks errors and running without permission checks. */
 
 :root {
   --ground: #f1f0ee;
@@ -21,14 +22,14 @@
   --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   --display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", ui-serif, Georgia, serif;
   --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  /* event types, as shades of ink */
+  /* event types: the only hues besides red */
   --c-status: #d6d4cf;
-  --c-thinking: #b3b0a9;
-  --c-tool_use: #6f6c66;
-  --c-tool_result: #9c9992;
   --c-text: #33312d;
-  --c-permission_request: #1c1b19;
-  --c-permission_response: #8e8b84;
+  --c-thinking: #8e9bb5;
+  --c-tool_use: #8ea588;
+  --c-tool_result: #c9d4c4;
+  --c-permission_request: #c48a70;
+  --c-permission_response: #ab96ae;
   --c-error: #d13b3b;
   color-scheme: light;
 }
@@ -49,12 +50,12 @@
     --danger: #f87171;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px -12px rgba(0, 0, 0, 0.7);
     --c-status: #3b3a37;
-    --c-thinking: #5c5a55;
-    --c-tool_use: #a8a59e;
-    --c-tool_result: #7a7872;
     --c-text: #dddbd5;
-    --c-permission_request: #edece8;
-    --c-permission_response: #85837c;
+    --c-thinking: #8c98b3;
+    --c-tool_use: #8fa789;
+    --c-tool_result: #55634f;
+    --c-permission_request: #c98f76;
+    --c-permission_response: #a892ab;
     --c-error: #f87171;
     color-scheme: dark;
   }
@@ -243,8 +244,7 @@ kbd {
   bottom: 2px;
   width: 2px;
   border-radius: 2px;
-  background: linear-gradient(var(--text), transparent);
-  opacity: 0.5;
+  background: linear-gradient(var(--border-strong), transparent);
 }
 .who { display: flex; align-items: baseline; gap: 8px; min-height: 22px; font-size: 13px; }
 .who .line-start { position: absolute; left: 0; top: 7px; width: 10px; height: 10px; border-radius: 50%; background: var(--text); }
@@ -304,14 +304,17 @@ kbd {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  border: 2px solid var(--text);
+  border: 2px solid var(--stop);
   background: var(--sheet);
 }
-.steps > details.thinking::before { border-color: var(--border-strong); }
-.steps > details.tool:not(.done)::before { background: var(--text); animation: ping 1.4s ease-out infinite; }
-.steps > .permission::before { top: 15px; border-radius: 2px; border-color: var(--text); background: var(--text); transform: rotate(45deg); }
+/* a stop takes the colour of its event type, as in the ribbon */
+.steps > details.thinking { --stop: var(--c-thinking); }
+.steps > details.tool { --stop: var(--c-tool_use); }
+.steps > .permission { --stop: var(--c-permission_request); }
+.steps > details.tool:not(.done)::before { background: var(--stop); animation: ping 1.4s ease-out infinite; }
+.steps > .permission::before { top: 15px; border-radius: 2px; background: var(--stop); transform: rotate(45deg); }
 .steps > .permission.resolved::before { top: 10px; border-color: var(--border-strong); background: var(--sheet); }
-@keyframes ping { from { box-shadow: 0 0 0 0 var(--ring); } to { box-shadow: 0 0 0 8px transparent; } }
+@keyframes ping { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--stop) 35%, transparent); } to { box-shadow: 0 0 0 8px transparent; } }
 
 /* ---- messages ---- */
 
