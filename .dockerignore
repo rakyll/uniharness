@@ -1,0 +1,11 @@
+.git
+.gitignore
+*.test
+coverage.out
+Dockerfile
+.dockerignore
+README.md
+AGENTS.md
+Makefile
+docs/
+scripts/
