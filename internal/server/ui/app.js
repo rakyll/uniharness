@@ -1442,8 +1442,6 @@ document.addEventListener("DOMContentLoaded", () => {
   $("copy-curl").addEventListener("click", (ev) => copy(grpcurl(), ev.currentTarget));
   $("inspector-toggle").addEventListener("click", () => setInspector($("inspector").hidden));
   $("inspector-close").addEventListener("click", () => setInspector(false));
-  const hour = new Date().getHours();
-  $("greeting").textContent = hour < 5 ? "Still up." : hour < 12 ? "Good morning." : hour < 18 ? "Good afternoon." : "Good evening.";
   for (const b of document.querySelectorAll(".starter")) {
     b.addEventListener("click", () => {
       $("input").value = b.textContent;
