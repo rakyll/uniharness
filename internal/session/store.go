@@ -39,7 +39,7 @@ type persisted struct {
 	Env            map[string]string            `json:"env,omitempty"`
 	NativeID       string                       `json:"native_session_id,omitempty"`
 	Handoff        bool                         `json:"handoff,omitempty"`
-	LastResult     *Result                      `json:"last_result,omitempty"`
+	Running        bool                         `json:"running,omitempty"`
 	CreatedAt      time.Time                    `json:"created_at"`
 	UpdatedAt      time.Time                    `json:"updated_at"`
 }

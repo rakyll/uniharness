@@ -227,11 +227,10 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 	if err := json.Unmarshal(line, &l); err != nil {
 		return nil
 	}
-	raw := json.RawMessage(append([]byte(nil), line...))
 	var out []Event
 	if l.SessionID != "" && l.SessionID != p.nativeID {
 		p.nativeID = l.SessionID
-		out = append(out, Event{Type: EventSession, NativeID: l.SessionID, Raw: raw})
+		out = append(out, Event{Type: EventSession, NativeID: l.SessionID})
 	}
 	switch l.Type {
 	case "assistant":
@@ -239,10 +238,10 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 			switch c.Type {
 			case "text":
 				p.texts = append(p.texts, c.Text)
-				out = append(out, Event{Type: EventText, Text: c.Text, Raw: raw})
+				out = append(out, Event{Type: EventText, Text: c.Text})
 			case "thinking":
 				if c.Thinking != "" { // empty when the provider redacts it
-					out = append(out, Event{Type: EventThinking, Text: c.Thinking, Raw: raw})
+					out = append(out, Event{Type: EventThinking, Text: c.Thinking})
 				}
 			case "tool_use":
 				if c.ID != "" {
@@ -251,7 +250,7 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 					}
 					p.tools[c.ID] = c.Name
 				}
-				out = append(out, Event{Type: EventToolUse, CallID: c.ID, Tool: c.Name, Text: toolSummary(c.Input), Raw: raw})
+				out = append(out, Event{Type: EventToolUse, CallID: c.ID, Tool: c.Name, Text: toolSummary(c.Input)})
 			}
 		}
 	case "user":
@@ -259,7 +258,7 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 			if c.Type == "tool_result" {
 				tool := p.tools[c.ToolUseID]
 				delete(p.tools, c.ToolUseID)
-				out = append(out, Event{Type: EventToolDone, CallID: c.ToolUseID, Tool: tool, IsError: c.IsError, Raw: raw})
+				out = append(out, Event{Type: EventToolDone, CallID: c.ToolUseID, Tool: tool, IsError: c.IsError})
 			}
 		}
 	case "result":
@@ -273,7 +272,7 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 			}
 		}
 		p.final = &r
-		out = append(out, Event{Type: EventResult, Text: r.Text, Usage: r.Usage, Raw: raw})
+		out = append(out, Event{Type: EventResult, Text: r.Text, Usage: r.Usage})
 	}
 	return out
 }

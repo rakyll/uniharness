@@ -155,7 +155,8 @@ func TestTranscript(t *testing.T) {
 		{Status: "idle", Error: "canceled", Event: harness.Event{Type: EventStatus}},
 		ev(EventStatus, "running", ""),
 		ev(EventInput, "", "two"),
-		ev(EventStatus, "idle", "second answer"),
+		ev(harness.EventText, "", "second answer"),
+		ev(EventStatus, "idle", ""),
 	}
 	want := "User: one\n\nAssistant:\n[tool Bash go test ./...]\npartial answer\n[canceled by the user]\n\n" +
 		"User: two\n\nAssistant:\nsecond answer\n\n"

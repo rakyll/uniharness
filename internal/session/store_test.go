@@ -120,8 +120,7 @@ func TestSessionsSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := s.Info()
-	if info.Status != StatusIdle || info.PermissionMode != "accept_edits" || info.LastResult == nil ||
-		info.LastResult.Output != "echo: hello" || len(info.Env) != 1 {
+	if info.Status != StatusIdle || info.PermissionMode != "accept_edits" || len(info.Env) != 1 {
 		t.Fatalf("restored info = %+v", info)
 	}
 	// The event log is replayed and continues where it left off.
@@ -171,8 +170,13 @@ func TestRestartDuringInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info := s.Info(); info.Status != StatusIdle || info.LastResult == nil || info.LastResult.Status == ResultRunning {
+	if info := s.Info(); info.Status != StatusIdle {
 		t.Fatalf("restored info = %+v", info)
+	}
+	replay, _, cancel := s.Subscribe(0)
+	cancel()
+	if last := replay[len(replay)-1]; last.Type != EventStatus || last.Status != string(StatusIdle) || last.Error != "canceled" {
+		t.Fatalf("last event = %+v, want idle/canceled", last)
 	}
 }
 
@@ -184,8 +188,7 @@ func TestCrashDuringInputIsMarkedFailed(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	// What a crash leaves behind: the input still marked running.
-	err = st.save(persisted{ID: "crashed", Agent: "fake", WorkDir: root, PermissionMode: "ask", CreatedAt: now, UpdatedAt: now,
-		LastResult: &Result{SessionID: "crashed", Status: ResultRunning, Input: "x", StartedAt: now}})
+	err = st.save(persisted{ID: "crashed", Agent: "fake", WorkDir: root, PermissionMode: "ask", Running: true, CreatedAt: now, UpdatedAt: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,8 +198,10 @@ func TestCrashDuringInputIsMarkedFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lr := s.Info().LastResult; lr.Status != ResultFailed || lr.Error != "uniharness restarted" || lr.FinishedAt == nil {
-		t.Fatalf("last result = %+v", lr)
+	replay, _, cancel := s.Subscribe(0)
+	cancel()
+	if len(replay) != 1 || replay[0].Status != string(StatusIdle) || replay[0].Error != "uniharness restarted" {
+		t.Fatalf("replay = %+v, want idle event with uniharness restarted", replay)
 	}
 }
 

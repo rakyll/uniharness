@@ -123,14 +123,14 @@ func (p *acpParser) finish(r Result) {
 
 // fail records that the handshake failed. The current input, if any, ends
 // with the error and so will any later one.
-func (p *acpParser) fail(msg string, raw json.RawMessage) []Event {
+func (p *acpParser) fail(msg string) []Event {
 	r := Result{IsError: true, Text: msg, NativeSessionID: p.nativeID}
 	p.fatal = &r
 	if !p.prompting {
 		return nil
 	}
 	p.finish(r)
-	return []Event{{Type: EventError, Text: msg, Raw: raw}}
+	return []Event{{Type: EventError, Text: msg}}
 }
 
 func (p *acpParser) parseLine(line []byte) []Event {
@@ -138,22 +138,21 @@ func (p *acpParser) parseLine(line []byte) []Event {
 	if err := json.Unmarshal(line, &m); err != nil {
 		return nil
 	}
-	raw := json.RawMessage(append([]byte(nil), line...))
 	switch {
 	case m.Method != "" && len(m.ID) > 0: // request from the agent
 		p.handleAgentRequest(m)
 		return nil
 	case m.Method != "": // notification
 		if m.Method == "session/update" && !p.replaying {
-			return p.handleUpdate(m.Params, raw)
+			return p.handleUpdate(m.Params)
 		}
 		return nil
 	default: // response to one of our requests
-		return p.handleResponse(m, raw)
+		return p.handleResponse(m)
 	}
 }
 
-func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
+func (p *acpParser) handleResponse(m acpMessage) []Event {
 	var id int
 	if json.Unmarshal(m.ID, &id) != nil {
 		return nil
@@ -165,7 +164,7 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 	switch method {
 	case "initialize":
 		if failed {
-			return p.fail("initialize failed: "+m.Error.Message, raw)
+			return p.fail("initialize failed: " + m.Error.Message)
 		}
 		if p.nativeID != "" {
 			p.call("session/resume", p.sessionParams())
@@ -182,7 +181,7 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 	case "session/load":
 		p.replaying = false
 		if failed {
-			return p.fail("could not resume session: "+m.Error.Message, raw)
+			return p.fail("could not resume session: " + m.Error.Message)
 		}
 		p.configure()
 	case "session/new":
@@ -194,11 +193,11 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 			if failed {
 				msg += ": " + m.Error.Message
 			}
-			return p.fail(msg, raw)
+			return p.fail(msg)
 		}
 		p.nativeID = r.SessionID
 		p.configure()
-		return []Event{{Type: EventSession, NativeID: r.SessionID, Raw: raw}}
+		return []Event{{Type: EventSession, NativeID: r.SessionID}}
 	case "session/set_mode":
 		// Best effort, like set_model.
 		p.modeSet = true
@@ -209,7 +208,7 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 	case "session/prompt":
 		if failed {
 			p.finish(Result{IsError: true, Text: m.Error.Message})
-			return []Event{{Type: EventError, Text: m.Error.Message, Raw: raw}}
+			return []Event{{Type: EventError, Text: m.Error.Message}}
 		}
 		var r struct {
 			StopReason string `json:"stopReason"`
@@ -227,7 +226,7 @@ func (p *acpParser) handleResponse(m acpMessage, raw json.RawMessage) []Event {
 				CachedTokens: r.Usage.CachedReadTokens, TotalTokens: r.Usage.TotalTokens}
 		}
 		p.finish(res)
-		return []Event{{Type: EventResult, Text: res.Text, Usage: res.Usage, Raw: raw}}
+		return []Event{{Type: EventResult, Text: res.Text, Usage: res.Usage}}
 	}
 	return nil
 }
@@ -285,7 +284,7 @@ func (t acpToolCall) tool() string {
 	return t.Title
 }
 
-func (p *acpParser) handleUpdate(params, raw json.RawMessage) []Event {
+func (p *acpParser) handleUpdate(params json.RawMessage) []Event {
 	var u struct {
 		Update struct {
 			acpToolCall
@@ -305,21 +304,21 @@ func (p *acpParser) handleUpdate(params, raw json.RawMessage) []Event {
 	case "agent_message_chunk":
 		if json.Unmarshal(up.Content, &chunk) == nil && chunk.Type == "text" && chunk.Text != "" {
 			p.text.WriteString(chunk.Text)
-			return []Event{{Type: EventText, Text: chunk.Text, Raw: raw}}
+			return []Event{{Type: EventText, Text: chunk.Text}}
 		}
 	case "agent_thought_chunk":
 		if json.Unmarshal(up.Content, &chunk) == nil && chunk.Text != "" {
-			return []Event{{Type: EventThinking, Text: chunk.Text, Raw: raw}}
+			return []Event{{Type: EventThinking, Text: chunk.Text}}
 		}
 	case "tool_call":
 		text := toolSummary(up.RawInput)
 		if text == "" {
 			text = up.Title
 		}
-		return []Event{{Type: EventToolUse, CallID: up.ToolCallID, Tool: up.tool(), Text: text, Raw: raw}}
+		return []Event{{Type: EventToolUse, CallID: up.ToolCallID, Tool: up.tool(), Text: text}}
 	case "tool_call_update":
 		if up.Status == "completed" || up.Status == "failed" {
-			return []Event{{Type: EventToolDone, CallID: up.ToolCallID, Tool: up.tool(), IsError: up.Status == "failed", Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: up.ToolCallID, Tool: up.tool(), IsError: up.Status == "failed"}}
 		}
 	}
 	return nil

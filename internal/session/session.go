@@ -148,9 +148,8 @@ type StreamEvent struct {
 	Seq  int64     `json:"seq"`
 	Time time.Time `json:"time"`
 	// Status is set on "status" events: "running" when the session accepts
-	// an input or compaction; "completed", "failed" or "canceled" when the
-	// harness is done with it (text holds the output, error the reason);
-	// then "idle"; and "closed" when the session goes away.
+	// an input or compaction; "idle" when it finishes (carrying error and
+	// usage); and "closed" when the session goes away.
 	Status string `json:"status,omitempty"`
 	Error  string `json:"error,omitempty"`
 	// Agent is set on "running" status events: the agent handling the input.
@@ -826,8 +825,8 @@ func (m *Manager) start(id, input string, sw *agentSwitch, nextPM harness.Permis
 		s.last = res
 	}
 	s.cancel = cancel
-	s.saveLocked()
 	s.status = StatusRunning
+	s.saveLocked()
 	p.firstSeq = s.publishRunningLocked(input, compact)
 	s.mu.Unlock()
 
@@ -913,7 +912,7 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 	}
 	if s.status != StatusClosed {
 		s.status = StatusIdle
-		s.publishStatusLocked(string(StatusIdle), res.Error, p.compact, harness.Event{Type: EventStatus, Text: res.Output, Usage: res.Usage})
+		s.publishStatusLocked(string(StatusIdle), res.Error, p.compact, harness.Event{Type: EventStatus, Usage: res.Usage})
 	}
 	s.cancel = nil
 	s.saveLocked()
@@ -1139,15 +1138,11 @@ func (m *Manager) Respond(id, requestID string, allow bool, message string) erro
 
 // snapshotLocked returns the on-disk form of the session. s.mu must be held.
 func (s *Session) snapshotLocked() persisted {
-	p := persisted{
+	return persisted{
 		ID: s.id, Agent: s.h.Name(), WorkDir: s.workDir, Model: s.model, PermissionMode: s.permissionMode,
-		MCPServers: s.mcpServers, Env: s.env, NativeID: s.nativeID, Handoff: s.handoff, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+		MCPServers: s.mcpServers, Env: s.env, NativeID: s.nativeID, Handoff: s.handoff,
+		Running: s.status == StatusRunning, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}
-	if s.last != nil {
-		r := *s.last
-		p.LastResult = &r
-	}
-	return p
 }
 
 // saveLocked writes session.json. s.mu must be held. Closed sessions are
@@ -1219,7 +1214,7 @@ func (m *Manager) restore() {
 		s := &Session{
 			id: l.ID, h: h, workDir: wd, model: l.Model, permissionMode: pm, mcpServers: mcp, env: env,
 			nativeID: l.NativeID, handoff: l.Handoff, status: StatusIdle, createdAt: l.CreatedAt, updatedAt: l.UpdatedAt,
-			last: l.LastResult, events: l.events, nextSeq: l.seq, maxEv: m.cfg.EventBuffer,
+			events: l.events, nextSeq: l.seq, maxEv: m.cfg.EventBuffer,
 			subs: map[chan StreamEvent]struct{}{}, log: m.log, store: m.store,
 		}
 		f, err := m.store.openEvents(l.ID)
@@ -1229,11 +1224,9 @@ func (m *Manager) restore() {
 		}
 		s.evFile = f
 		s.mu.Lock()
-		// An input that was running when uniharness stopped can't be resumed.
-		if s.last != nil && s.last.Status == ResultRunning {
-			now := time.Now().UTC()
-			s.last.Status, s.last.Error, s.last.FinishedAt = ResultFailed, "uniharness restarted", &now
-			s.publishStatusLocked(string(StatusIdle), s.last.Error, false, harness.Event{Type: EventStatus})
+		// A run that was active when uniharness stopped cannot be resumed.
+		if l.Running {
+			s.publishStatusLocked(string(StatusIdle), "uniharness restarted", false, harness.Event{Type: EventStatus})
 			s.saveLocked()
 		}
 		s.mu.Unlock()

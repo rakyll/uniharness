@@ -162,12 +162,11 @@ func (p *codexParser) parseLine(line []byte) []Event {
 	if err := json.Unmarshal(line, &l); err != nil {
 		return nil
 	}
-	raw := json.RawMessage(append([]byte(nil), line...))
 	switch l.Type {
 	case "thread.started":
 		if l.ThreadID != "" {
 			p.nativeID = l.ThreadID
-			return []Event{{Type: EventSession, NativeID: l.ThreadID, Raw: raw}}
+			return []Event{{Type: EventSession, NativeID: l.ThreadID}}
 		}
 	case "item.started":
 		if l.Item == nil {
@@ -175,11 +174,11 @@ func (p *codexParser) parseLine(line []byte) []Event {
 		}
 		switch l.Item.Type {
 		case "command_execution":
-			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "shell", Text: l.Item.Command, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "shell", Text: l.Item.Command}}
 		case "mcp_tool_call":
-			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: l.Item.Server + "." + l.Item.Tool, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: l.Item.Server + "." + l.Item.Tool}}
 		case "web_search":
-			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "web_search", Text: l.Item.Query, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "web_search", Text: l.Item.Query}}
 		}
 	case "item.completed":
 		if l.Item == nil {
@@ -189,19 +188,19 @@ func (p *codexParser) parseLine(line []byte) []Event {
 		switch l.Item.Type {
 		case "agent_message":
 			p.lastMsg = l.Item.Text
-			return []Event{{Type: EventText, Text: l.Item.Text, Raw: raw}}
+			return []Event{{Type: EventText, Text: l.Item.Text}}
 		case "reasoning":
-			return []Event{{Type: EventThinking, Text: l.Item.Text, Raw: raw}}
+			return []Event{{Type: EventThinking, Text: l.Item.Text}}
 		case "command_execution":
-			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: "shell", IsError: isErr, Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: "shell", IsError: isErr}}
 		case "mcp_tool_call":
-			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: l.Item.Server + "." + l.Item.Tool, IsError: isErr, Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: l.Item.Server + "." + l.Item.Tool, IsError: isErr}}
 		case "web_search":
-			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: "web_search", IsError: isErr, Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: "web_search", IsError: isErr}}
 		case "file_change":
-			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "file_change", Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "file_change"}}
 		case "error":
-			return []Event{{Type: EventError, Text: l.Item.Message, Raw: raw}}
+			return []Event{{Type: EventError, Text: l.Item.Message}}
 		}
 	case "turn.completed":
 		if l.Usage != nil {
@@ -212,16 +211,16 @@ func (p *codexParser) parseLine(line []byte) []Event {
 				TotalTokens:  l.Usage.InputTokens + l.Usage.OutputTokens,
 			}
 		}
-		return []Event{{Type: EventResult, Text: p.lastMsg, Usage: p.usage, Raw: raw}}
+		return []Event{{Type: EventResult, Text: p.lastMsg, Usage: p.usage}}
 	case "turn.failed":
 		p.failed = true
 		msg := ""
 		if l.Error != nil {
 			msg = l.Error.Message
 		}
-		return []Event{{Type: EventError, Text: msg, Raw: raw}}
+		return []Event{{Type: EventError, Text: msg}}
 	case "error":
-		return []Event{{Type: EventError, Text: l.Message, Raw: raw}}
+		return []Event{{Type: EventError, Text: l.Message}}
 	}
 	return nil
 }

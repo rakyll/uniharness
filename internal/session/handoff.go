@@ -74,11 +74,7 @@ func transcript(events []StreamEvent, max int) string {
 		case e.Type == harness.EventText:
 			text.WriteString(e.Text)
 		case e.Type == EventStatus && e.Status == string(StatusIdle):
-			out := e.Text
-			if out == "" {
-				out = text.String()
-			}
-			if out = strings.TrimSpace(out); out != "" {
+			if out := strings.TrimSpace(text.String()); out != "" {
 				b.WriteString(out + "\n")
 			}
 			switch e.Error {

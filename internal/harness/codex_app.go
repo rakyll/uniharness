@@ -145,14 +145,14 @@ func (p *codexAppParser) finish(r Result) {
 
 // fail records that the handshake failed. The current input, if any, ends
 // with the error and so will any later one.
-func (p *codexAppParser) fail(msg string, raw json.RawMessage) []Event {
+func (p *codexAppParser) fail(msg string) []Event {
 	r := Result{IsError: true, Text: msg, NativeSessionID: p.nativeID}
 	p.fatal = &r
 	if !p.prompting {
 		return nil
 	}
 	p.finish(r)
-	return []Event{{Type: EventError, Text: msg, Raw: raw}}
+	return []Event{{Type: EventError, Text: msg}}
 }
 
 func (p *codexAppParser) parseLine(line []byte) []Event {
@@ -160,19 +160,18 @@ func (p *codexAppParser) parseLine(line []byte) []Event {
 	if err := json.Unmarshal(line, &m); err != nil {
 		return nil
 	}
-	raw := json.RawMessage(append([]byte(nil), line...))
 	switch {
 	case m.Method != "" && len(m.ID) > 0: // request from Codex
 		p.handleServerRequest(m)
 		return nil
 	case m.Method != "":
-		return p.handleNotification(m, raw)
+		return p.handleNotification(m)
 	default: // response to one of our requests
-		return p.handleResponse(m, raw)
+		return p.handleResponse(m)
 	}
 }
 
-func (p *codexAppParser) handleResponse(m codexAppMessage, raw json.RawMessage) []Event {
+func (p *codexAppParser) handleResponse(m codexAppMessage) []Event {
 	var id int
 	if json.Unmarshal(m.ID, &id) != nil {
 		return nil
@@ -187,7 +186,7 @@ func (p *codexAppParser) handleResponse(m codexAppMessage, raw json.RawMessage) 
 	switch method {
 	case "initialize":
 		if m.Error != nil {
-			return p.fail("initialize failed"+errMsg, raw)
+			return p.fail("initialize failed" + errMsg)
 		}
 		_ = p.in.writeJSON(map[string]any{"method": "initialized"})
 		if p.nativeID != "" {
@@ -203,9 +202,9 @@ func (p *codexAppParser) handleResponse(m codexAppMessage, raw json.RawMessage) 
 		}
 		if m.Error != nil || json.Unmarshal(m.Result, &r) != nil || r.Thread.ID == "" {
 			if method == "thread/resume" {
-				return p.fail("could not resume session"+errMsg, raw)
+				return p.fail("could not resume session" + errMsg)
 			}
-			return p.fail("thread/start failed"+errMsg, raw)
+			return p.fail("thread/start failed" + errMsg)
 		}
 		p.nativeID, p.ready = r.Thread.ID, true
 		if p.prompting {
@@ -213,11 +212,11 @@ func (p *codexAppParser) handleResponse(m codexAppMessage, raw json.RawMessage) 
 				_ = p.in.writeRaw(b)
 			}
 		}
-		return []Event{{Type: EventSession, NativeID: r.Thread.ID, Raw: raw}}
+		return []Event{{Type: EventSession, NativeID: r.Thread.ID}}
 	case "turn/start", "thread/compact/start":
 		if m.Error != nil {
 			p.finish(Result{IsError: true, Text: m.Error.Message})
-			return []Event{{Type: EventError, Text: m.Error.Message, Raw: raw}}
+			return []Event{{Type: EventError, Text: m.Error.Message}}
 		}
 	}
 	return nil
@@ -240,7 +239,7 @@ type codexAppItem struct {
 	Changes  json.RawMessage `json:"changes"`
 }
 
-func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessage) []Event {
+func (p *codexAppParser) handleNotification(m codexAppMessage) []Event {
 	var n struct {
 		ThreadID string        `json:"threadId"`
 		Item     *codexAppItem `json:"item"`
@@ -272,14 +271,14 @@ func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessa
 		}
 		switch it := n.Item; it.Type {
 		case "commandExecution":
-			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "shell", Text: it.Command, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "shell", Text: it.Command}}
 		case "fileChange":
 			p.changes[it.ID] = it.Changes
-			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "file_change", Text: changedPaths(it.Changes), Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "file_change", Text: changedPaths(it.Changes)}}
 		case "mcpToolCall":
-			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: it.Server + "." + it.Tool, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: it.Server + "." + it.Tool}}
 		case "webSearch":
-			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "web_search", Text: it.Query, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "web_search", Text: it.Query}}
 		}
 	case "item/completed":
 		if n.Item == nil {
@@ -291,7 +290,7 @@ func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessa
 				return nil
 			}
 			p.lastMsg = it.Text
-			return []Event{{Type: EventText, Text: it.Text, Raw: raw}}
+			return []Event{{Type: EventText, Text: it.Text}}
 		case "reasoning":
 			text := strings.Join(it.Summary, "\n\n")
 			if text == "" {
@@ -300,17 +299,17 @@ func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessa
 				text = strings.Join(content, "\n\n")
 			}
 			if text != "" {
-				return []Event{{Type: EventThinking, Text: text, Raw: raw}}
+				return []Event{{Type: EventThinking, Text: text}}
 			}
 		case "fileChange":
 			delete(p.changes, it.ID)
-			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "file_change", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "file_change", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error)}}
 		case "commandExecution":
-			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "shell", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "shell", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error)}}
 		case "mcpToolCall":
-			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: it.Server + "." + it.Tool, IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: it.Server + "." + it.Tool, IsError: codexItemFailed(it.Status, it.ExitCode, it.Error)}}
 		case "webSearch":
-			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "web_search", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "web_search", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error)}}
 		}
 	case "thread/tokenUsage/updated":
 		if t := n.TokenUsage; t != nil {
@@ -332,10 +331,10 @@ func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessa
 				res.Text = msg
 			}
 			p.finish(res)
-			return []Event{{Type: EventError, Text: msg, Raw: raw}}
+			return []Event{{Type: EventError, Text: msg}}
 		}
 		p.finish(res)
-		return []Event{{Type: EventResult, Text: res.Text, Usage: res.Usage, Raw: raw}}
+		return []Event{{Type: EventResult, Text: res.Text, Usage: res.Usage}}
 	}
 	return nil
 }
