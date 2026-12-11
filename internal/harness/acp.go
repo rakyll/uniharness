@@ -289,26 +289,27 @@ func (p *acpParser) handleUpdate(params, raw json.RawMessage) []Event {
 	var u struct {
 		Update struct {
 			acpToolCall
-			SessionUpdate string `json:"sessionUpdate"`
-			Content       struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
+			SessionUpdate string          `json:"sessionUpdate"`
+			Content       json.RawMessage `json:"content"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &u) != nil {
 		return nil
 	}
 	up := u.Update
+	var chunk struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
 	switch up.SessionUpdate {
 	case "agent_message_chunk":
-		if up.Content.Type == "text" && up.Content.Text != "" {
-			p.text.WriteString(up.Content.Text)
-			return []Event{{Type: EventText, Text: up.Content.Text, Raw: raw}}
+		if json.Unmarshal(up.Content, &chunk) == nil && chunk.Type == "text" && chunk.Text != "" {
+			p.text.WriteString(chunk.Text)
+			return []Event{{Type: EventText, Text: chunk.Text, Raw: raw}}
 		}
 	case "agent_thought_chunk":
-		if up.Content.Text != "" {
-			return []Event{{Type: EventThinking, Text: up.Content.Text, Raw: raw}}
+		if json.Unmarshal(up.Content, &chunk) == nil && chunk.Text != "" {
+			return []Event{{Type: EventThinking, Text: chunk.Text, Raw: raw}}
 		}
 	case "tool_call":
 		text := toolSummary(up.RawInput)

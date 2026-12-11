@@ -143,7 +143,12 @@ func fakeACP() {
 				} `json:"result"`
 			}
 			_ = json.Unmarshal(in.Bytes(), &r)
-			notify(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
+			notify(map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    "t1",
+				"status":        "completed",
+				"content":       []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "hi"}}},
+			})
 			text := r.ID + ":" + r.Result.Outcome.OptionID
 			if mode != "" {
 				text = mode + "|" + text

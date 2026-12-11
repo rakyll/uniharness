@@ -662,6 +662,11 @@ function render(e) {
   }
 }
 
+function finishTools() {
+  for (const node of state.tools.values()) node.classList.add("done");
+  state.tools.clear();
+}
+
 function renderStatus(e) {
   const p = e.payload;
   const st = stripEnum(p.state, "SESSION_STATE_");
@@ -669,7 +674,7 @@ function renderStatus(e) {
     case "running":
       state.agentMsg = null;
       state.thinking = null;
-      state.tools.clear();
+      finishTools();
       if (p.compaction) {
         state.compactNote = append(el("div", "note", "Compacting the conversation…"));
         break;
@@ -683,6 +688,7 @@ function renderStatus(e) {
       }
       break;
     case "idle":
+      finishTools();
       if (p.compaction) {
         if (p.error) {
           if (state.compactNote) state.compactNote.remove();
@@ -696,6 +702,7 @@ function renderStatus(e) {
       }
       break;
     case "closed":
+      finishTools();
       append(el("div", "note", "Session closed"));
       break;
   }
