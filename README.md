@@ -5,6 +5,10 @@ uniharness is a server that exposes a coding agent behind the
 [`api/v1alpha1/agent_service.proto`](api/v1alpha1/agent_service.proto)). It
 supports Antigravity, Claude Code and Codex.
 
+It is a convenience layer for switching between coding agents and for
+building applications that do not depend on any one of them. Some agent
+features may lag behind the agents' own releases or be limited.
+
 ![uniharness web UI](docs/ui.gif)
 
 ## Install
