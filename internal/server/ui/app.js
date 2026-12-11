@@ -7,7 +7,7 @@
 const $ = (id) => document.getElementById(id);
 
 const EVENT_TYPES = [
-  "status", "input", "output", "thinking", "tool_use", "tool_result",
+  "state", "input", "output", "thinking", "tool_use", "tool_result",
   "error", "permission_request", "permission_response",
 ];
 const GROUPABLE = new Set(["output", "thinking"]);
@@ -29,7 +29,7 @@ const state = {
   turns: [],               // one per input, see trackTurn
   agentMsg: null,          // agent message being streamed
   thinking: null,          // thinking block being streamed
-  tool: null,              // last tool call, until its result arrives
+  tools: new Map(),        // call_id -> tool <details> element
   turnAgent: null,         // agent of the latest input, to mark switches
   permissions: new Map(),  // permission id -> card
   queues: new Map(),       // session id -> SendRequest bodies waiting for idle
@@ -269,7 +269,7 @@ function resetView() {
   state.turns = [];
   state.agentMsg = null;
   state.thinking = null;
-  state.tool = null;
+  state.tools.clear();
   state.turnAgent = null;
   state.permissions.clear();
   state.list = { last: null };
@@ -322,10 +322,9 @@ async function openSession(id) {
   $("welcome").hidden = true;
   showSessionControls(true);
   if (info.agent) $("agent").value = info.agent;
-  if (info.permission_mode) syncPermissionMode(info.permission_mode);
   renderQueue();
   renderInfo();
-  setStatus(stripEnum(info.status, "STATUS_"));
+  setStatus(stripEnum(info.state, "SESSION_STATE_"));
   $("input").focus();
 
   const es = new EventSource(`${sessionPath(id)}/events?since=0`);
@@ -432,8 +431,8 @@ function accept(raw) {
   render(e);
   if (turn) renderTurnMeta(turn);
   addListRow(e);
-  if (e.type === "status") {
-    const st = stripEnum(e.payload.status, "STATUS_");
+  if (e.type === "state") {
+    const st = stripEnum(e.payload.state, "SESSION_STATE_");
     if (["running", "idle", "closed"].includes(st)) setStatus(st);
     if (st === "idle") refreshInfo();
     if (st === "closed") closeStream();
@@ -448,8 +447,8 @@ function eventTool(e) {
 function eventText(e) {
   const p = e.payload;
   switch (e.type) {
-    case "status":
-      return [stripEnum(p.status, "STATUS_"), p.error].filter(Boolean).join(" · ");
+    case "state":
+      return [stripEnum(p.state, "SESSION_STATE_"), p.error].filter(Boolean).join(" · ");
     case "permission_request": {
       const r = p.request || {};
       return r.title || summarizeInput(r.input) || "";
@@ -505,8 +504,8 @@ function eventRow(g, start) {
 
 function trackTurn(e) {
   const t = Date.parse(e.time);
-  if (e.type === "status") {
-    const st = stripEnum(e.payload.status, "STATUS_");
+  if (e.type === "state") {
+    const st = stripEnum(e.payload.state, "SESSION_STATE_");
     if (st === "running" && e.payload.compaction) return null;
     if (st === "running") {
       const agent = e.agent || (state.info && state.info.agent) || "";
@@ -518,11 +517,11 @@ function trackTurn(e) {
     const turn = state.turns[state.turns.length - 1];
     if (!turn || turn.total !== null) return null;
     turn.events.push(e);
-    if (["completed", "failed", "canceled"].includes(st)) {
+    if (st === "idle") {
       turn.total = t - turn.start;
-      turn.status = st;
-      turn.usage = e.payload.usage || null;
       turn.error = e.payload.error || "";
+      turn.status = turn.error ? (turn.error === "canceled" ? "canceled" : "failed") : "completed";
+      turn.usage = e.payload.usage || null;
     }
     renderInputs();
     return turn;
@@ -619,7 +618,7 @@ function agentMessage() {
 function render(e) {
   const p = e.payload;
   switch (e.type) {
-    case "status":
+    case "state":
       renderStatus(e);
       break;
     case "input":
@@ -643,12 +642,14 @@ function render(e) {
       state.agentMsg = null;
       renderTool(e);
       break;
-    case "tool_result":
-      if (state.tool) {
-        state.tool.classList.add("done");
-        state.tool = null;
+    case "tool_result": {
+      const node = state.tools.get(p.call_id);
+      if (node) {
+        node.classList.add("done");
+        state.tools.delete(p.call_id);
       }
       break;
+    }
     case "error":
       append(el("div", "note error", p.text || "Error"));
       break;
@@ -663,12 +664,12 @@ function render(e) {
 
 function renderStatus(e) {
   const p = e.payload;
-  const st = stripEnum(p.status, "STATUS_");
+  const st = stripEnum(p.state, "SESSION_STATE_");
   switch (st) {
     case "running":
       state.agentMsg = null;
       state.thinking = null;
-      state.tool = null;
+      state.tools.clear();
       if (p.compaction) {
         state.compactNote = append(el("div", "note", "Compacting the conversation…"));
         break;
@@ -681,17 +682,18 @@ function renderStatus(e) {
         renderQueue();
       }
       break;
-    case "completed":
+    case "idle":
       if (p.compaction) {
-        if (state.compactNote) state.compactNote.textContent = "Conversation compacted";
+        if (p.error) {
+          if (state.compactNote) state.compactNote.remove();
+          append(el("div", "note error", p.error === "canceled" ? "canceled" : `failed: ${p.error}`));
+        } else if (state.compactNote) {
+          state.compactNote.textContent = "Conversation compacted";
+        }
         state.compactNote = null;
+      } else if (p.error) {
+        append(el("div", "note error", p.error === "canceled" ? "canceled" : `failed: ${p.error}`));
       }
-      break;
-    case "failed":
-    case "canceled":
-      if (p.compaction && state.compactNote) state.compactNote.remove();
-      state.compactNote = null;
-      append(el("div", "note error", p.error ? `${st}: ${p.error}` : st));
       break;
     case "closed":
       append(el("div", "note", "Session closed"));
@@ -713,7 +715,7 @@ function renderTool(e) {
       d.appendChild(pre);
     }
   });
-  state.tool = append(d);
+  state.tools.set(p.call_id, append(d));
 }
 
 function renderPermission(req) {
@@ -790,12 +792,11 @@ function renderInfo() {
     return;
   }
   const add = (k, v, cls) => dl.append(el("dt", "", k), el("dd", cls || "", v === "" || v == null ? "–" : String(v)));
-  const st = state.status || stripEnum(info.status, "STATUS_");
+  const st = state.status || stripEnum(info.state, "SESSION_STATE_");
   add("id", info.id, "mono");
   if (info.agent) add("agent", info.agent);
   add("atespace", info.atespace);
-  add("status", st, `st-${st}`);
-  add("permission_mode", stripEnum(info.permission_mode, "PERMISSION_MODE_"));
+  add("state", st, `st-${st}`);
   if (state.meta && state.meta.workdir) add("workdir", state.meta.workdir, "mono");
   add("created", info.create_time && new Date(info.create_time).toLocaleString());
   add("updated", info.update_time && new Date(info.update_time).toLocaleString());
@@ -837,7 +838,7 @@ function addListRow(e) {
   const list = state.list;
   const box = $("event-list");
   countType(e.type);
-  if (e.type === "status" && stripEnum(e.payload.status, "STATUS_") === "running") {
+  if (e.type === "state" && stripEnum(e.payload.state, "SESSION_STATE_") === "running") {
     if (!e.payload.compaction) list.turn = (list.turn || 0) + 1;
     list.start = Date.parse(e.time);
     box.appendChild(el("div", "ev-turn", e.payload.compaction ? "Compaction" : `Input ${list.turn}`));
@@ -876,7 +877,7 @@ function rebuildList() {
   let turn = 0;
   let last = null;
   for (const e of state.events) {
-    if (e.type === "status" && stripEnum(e.payload.status, "STATUS_") === "running") {
+    if (e.type === "state" && stripEnum(e.payload.state, "SESSION_STATE_") === "running") {
       start = Date.parse(e.time);
       if (!e.payload.compaction) turn++;
       rows.push(el("div", "ev-turn", e.payload.compaction ? "Compaction" : `Input ${turn}`));
@@ -948,17 +949,16 @@ function closeDetail() {
 // ---- actions ----------------------------------------------------------------
 
 function sendBody() {
-  const body = { input: { text: $("input").value } };
+  const body = {
+    input: { text: $("input").value },
+    permission_mode: $("permission-mode").value,
+  };
   if (state.id) {
     body.session_id = state.id;
     if (state.info && $("agent").value && $("agent").value !== state.info.agent) body.agent = $("agent").value;
-    if (state.info && $("permission-mode").value && $("permission-mode").value !== state.info.permission_mode) {
-      body.permission_mode = $("permission-mode").value;
-    }
     return body;
   }
   if ($("agent").value) body.agent = $("agent").value;
-  body.permission_mode = $("permission-mode").value;
   const id = $("session-id").value.trim();
   if (id) body.session_id = id;
   return body;
@@ -966,11 +966,16 @@ function sendBody() {
 
 function grpcurl() {
   const { agent, ...protoBody } = sendBody();
-  if (state.id) delete protoBody.permission_mode;
   const q = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
   const tls = location.protocol === "https:" ? "" : "-plaintext ";
   const hdr = agent ? `-H ${q(`x-agent: ${agent}`)} ` : "";
-  return `grpcurl ${tls}${hdr}-import-path api/v1alpha1 -proto agent_service.proto -d ${q(JSON.stringify(protoBody))} ${q(location.host)} ax.v1alpha1.AgentService/Send`;
+  const base = `grpcurl ${tls}${hdr}-import-path api/v1alpha1 -proto agent_service.proto`;
+  if (state.id) {
+    return `${base} -d ${q(JSON.stringify(protoBody))} ${q(location.host)} ax.v1alpha1.AgentService/Send`;
+  }
+  const createBody = protoBody.session_id ? { session_id: protoBody.session_id } : {};
+  const sid = protoBody.session_id || "<session-uuid>";
+  return `${base} -d ${q(JSON.stringify(createBody))} ${q(location.host)} ax.v1alpha1.AgentService/CreateSession && ${base} -d ${q(JSON.stringify({ ...protoBody, session_id: sid }))} ${q(location.host)} ax.v1alpha1.AgentService/Send`;
 }
 
 async function submit(ev) {
@@ -980,7 +985,6 @@ async function submit(ev) {
     if (input.value.trim()) {
       const body = sendBody();
       if ($("agent").value) body.agent = $("agent").value;
-      if ($("permission-mode").value) body.permission_mode = $("permission-mode").value;
       queue(body);
       input.value = "";
       autoGrow();
@@ -994,7 +998,17 @@ async function submit(ev) {
   showError(null);
   $("send").disabled = true;
   const body = sendBody();
+  let createdId = null;
   try {
+    if (!state.id) {
+      const createReq = {};
+      if (body.agent) createReq.agent = body.agent;
+      if (body.session_id) createReq.session_id = body.session_id;
+      const created = await api("POST", "/ui/api/sessions", createReq);
+      createdId = created.id;
+      body.session_id = created.id;
+      delete body.agent;
+    }
     const sess = await api("POST", "/ui/api/send", body);
     input.value = "";
     if (!state.id) {
@@ -1006,6 +1020,7 @@ async function submit(ev) {
       renderInfo();
     }
   } catch (err) {
+    if (createdId) api("DELETE", sessionPath(createdId)).catch(() => {});
     showError(err);
   } finally {
     autoGrow();

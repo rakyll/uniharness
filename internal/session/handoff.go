@@ -73,7 +73,7 @@ func transcript(events []StreamEvent, max int) string {
 			fmt.Fprintf(&b, "[tool %s]\n", clip(strings.TrimSpace(e.Tool+" "+e.Text), 200))
 		case e.Type == harness.EventText:
 			text.WriteString(e.Text)
-		case e.Type == EventStatus && (e.Status == string(ResultCompleted) || e.Status == string(ResultFailed) || e.Status == string(ResultCanceled)):
+		case e.Type == EventStatus && e.Status == string(StatusIdle):
 			out := e.Text
 			if out == "" {
 				out = text.String()
@@ -81,11 +81,12 @@ func transcript(events []StreamEvent, max int) string {
 			if out = strings.TrimSpace(out); out != "" {
 				b.WriteString(out + "\n")
 			}
-			switch e.Status {
-			case string(ResultFailed):
-				fmt.Fprintf(&b, "[failed: %s]\n", clip(e.Error, 200))
-			case string(ResultCanceled):
+			switch e.Error {
+			case "":
+			case "canceled":
 				b.WriteString("[canceled by the user]\n")
+			default:
+				fmt.Fprintf(&b, "[failed: %s]\n", clip(e.Error, 200))
 			}
 			b.WriteString("\n")
 			flush()

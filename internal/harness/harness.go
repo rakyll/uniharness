@@ -58,8 +58,10 @@ const (
 // harness JSON line so clients can access harness-specific details.
 type Event struct {
 	Type     EventType       `json:"type"`
+	CallID   string          `json:"call_id,omitempty"`
 	Text     string          `json:"text,omitempty"`
 	Tool     string          `json:"tool,omitempty"`
+	IsError  bool            `json:"is_error,omitempty"`
 	NativeID string          `json:"-"` // internal: used to resume the harness session
 	Usage    *Usage          `json:"usage,omitempty"`
 	Raw      json.RawMessage `json:"raw,omitempty"`

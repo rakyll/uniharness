@@ -32,9 +32,13 @@ Open http://127.0.0.1:7777/ui/ for an embedded web UI backed by a private
 ## Use
 
 ```sh
-# Send an input. Pass -H 'x-agent: …' (agy, claude or codex) to override -agent:
+# Create a session (pass -H 'x-agent: …' for agy, claude or codex to override -agent):
 grpcurl -plaintext -H 'x-agent: claude' -import-path api/v1alpha1 -proto agent_service.proto \
-  -d '{"input":{"text":"Summarize this repo"},"permission_mode":"PERMISSION_MODE_ACCEPT_EDITS"}' \
+  -d '{}' 127.0.0.1:7777 ax.v1alpha1.AgentService/CreateSession
+
+# Send an input to that session (returns immediately in SESSION_STATE_RUNNING):
+grpcurl -plaintext -import-path api/v1alpha1 -proto agent_service.proto \
+  -d '{"session_id":"5f0c9d4e-…","input":{"text":"Summarize this repo"},"permission_mode":"PERMISSION_MODE_ACCEPT_EDITS"}' \
   127.0.0.1:7777 ax.v1alpha1.AgentService/Send
 
 # Stream events from that session:
@@ -47,7 +51,8 @@ grpcurl -plaintext -import-path api/v1alpha1 -proto agent_service.proto \
 
 | RPC | Description |
 |---|---|
-| `Send` | Send an input to a session, creating it if needed |
+| `CreateSession` | Create an idle session |
+| `Send` | Send an input (with per-input `permission_mode`) to an existing session |
 | `GetSession` | Get a session's current state |
 | `StreamEvents` | Replay retained events after `since_seq` and follow live events |
 | `Cancel` | Cancel the running input or compaction |

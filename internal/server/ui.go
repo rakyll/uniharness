@@ -37,6 +37,7 @@ func (s *Server) newUIHandler() http.Handler {
 	mux.Handle("GET /ui/", uiHandler())
 	mux.Handle("GET /ui", http.RedirectHandler("/ui/", http.StatusFound))
 	mux.HandleFunc("GET /ui/api/meta", s.uiMeta)
+	mux.HandleFunc("POST /ui/api/sessions", s.uiCreateSession)
 	mux.HandleFunc("POST /ui/api/send", s.uiSend)
 	mux.HandleFunc("GET /ui/api/sessions/{id}", s.uiGetSession)
 	mux.HandleFunc("GET /ui/api/sessions/{id}/events", s.uiStreamEvents)
@@ -87,40 +88,62 @@ func (s *Server) uiMeta(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) uiSend(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r)
+func (s *Server) uiCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req v1alpha1.CreateSessionRequest
+	agent, ok := decodeProtoWithAgent(w, r, &req)
 	if !ok {
 		return
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
-		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
-		return
-	}
-	var agent string
-	if raw, has := fields["agent"]; has {
-		if err := json.Unmarshal(raw, &agent); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request", "agent must be a string")
-			return
-		}
-		delete(fields, "agent")
-		var err error
-		if body, err = json.Marshal(fields); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
-			return
-		}
-	}
-	var req v1alpha1.SendRequest
-	if err := protojson.Unmarshal(body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
-	}
-	sess, activeAgent, err := s.send(&req, agent, true)
+	sess, activeAgent, err := s.createSession(&req, agent)
 	if err != nil {
 		writeGRPCError(w, err)
 		return
 	}
 	writeProtoWithAgent(w, http.StatusOK, sess, activeAgent)
+}
+
+func (s *Server) uiSend(w http.ResponseWriter, r *http.Request) {
+	var req v1alpha1.SendRequest
+	agent, ok := decodeProtoWithAgent(w, r, &req)
+	if !ok {
+		return
+	}
+	sess, activeAgent, err := s.send(&req, agent)
+	if err != nil {
+		writeGRPCError(w, err)
+		return
+	}
+	writeProtoWithAgent(w, http.StatusOK, sess, activeAgent)
+}
+
+func decodeProtoWithAgent(w http.ResponseWriter, r *http.Request, msg proto.Message) (string, bool) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return "", false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
+		return "", false
+	}
+	var agent string
+	if raw, has := fields["agent"]; has {
+		if err := json.Unmarshal(raw, &agent); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "agent must be a string")
+			return "", false
+		}
+		delete(fields, "agent")
+		var err error
+		if body, err = json.Marshal(fields); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
+			return "", false
+		}
+	}
+	if err := protojson.Unmarshal(body, msg); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return "", false
+	}
+	return agent, true
 }
 
 func (s *Server) uiGetSession(w http.ResponseWriter, r *http.Request) {
@@ -251,8 +274,8 @@ func (s *Server) uiStreamEvents(w http.ResponseWriter, r *http.Request) {
 
 func eventKind(ev *v1alpha1.Event) string {
 	switch ev.GetType().(type) {
-	case *v1alpha1.Event_Status:
-		return "status"
+	case *v1alpha1.Event_State:
+		return "state"
 	case *v1alpha1.Event_Input:
 		return "input"
 	case *v1alpha1.Event_Output:
@@ -356,6 +379,8 @@ func writeGRPCError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_request", st.Message())
 	case codes.NotFound:
 		writeError(w, http.StatusNotFound, "not_found", st.Message())
+	case codes.AlreadyExists:
+		writeError(w, http.StatusConflict, "already_exists", st.Message())
 	case codes.FailedPrecondition:
 		writeError(w, http.StatusConflict, "failed_precondition", st.Message())
 	case codes.ResourceExhausted:

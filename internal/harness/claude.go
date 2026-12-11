@@ -116,6 +116,7 @@ func writeTempJSON(servers map[string]MCPServer) (string, func(), error) {
 
 type claudeParser struct {
 	nativeID string
+	tools    map[string]string
 	texts    []string
 	final    *Result
 
@@ -193,11 +194,14 @@ type claudeLine struct {
 	SessionID string `json:"session_id"`
 	Message   struct {
 		Content []struct {
-			Type     string          `json:"type"`
-			Text     string          `json:"text"`
-			Thinking string          `json:"thinking"`
-			Name     string          `json:"name"`
-			Input    json.RawMessage `json:"input"`
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			ToolUseID string          `json:"tool_use_id"`
+			IsError   bool            `json:"is_error"`
+			Text      string          `json:"text"`
+			Thinking  string          `json:"thinking"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
 		} `json:"content"`
 	} `json:"message"`
 	Result  string `json:"result"`
@@ -241,13 +245,21 @@ func (p *claudeParser) parseLine(line []byte) []Event {
 					out = append(out, Event{Type: EventThinking, Text: c.Thinking, Raw: raw})
 				}
 			case "tool_use":
-				out = append(out, Event{Type: EventToolUse, Tool: c.Name, Text: toolSummary(c.Input), Raw: raw})
+				if c.ID != "" {
+					if p.tools == nil {
+						p.tools = make(map[string]string)
+					}
+					p.tools[c.ID] = c.Name
+				}
+				out = append(out, Event{Type: EventToolUse, CallID: c.ID, Tool: c.Name, Text: toolSummary(c.Input), Raw: raw})
 			}
 		}
 	case "user":
 		for _, c := range l.Message.Content {
 			if c.Type == "tool_result" {
-				out = append(out, Event{Type: EventToolDone, Raw: raw})
+				tool := p.tools[c.ToolUseID]
+				delete(p.tools, c.ToolUseID)
+				out = append(out, Event{Type: EventToolDone, CallID: c.ToolUseID, Tool: tool, IsError: c.IsError, Raw: raw})
 			}
 		}
 	case "result":

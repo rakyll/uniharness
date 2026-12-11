@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +9,70 @@ import (
 
 	"github.com/rakyll/uniharness/internal/harness"
 )
+
+type toolCallHarness struct{}
+
+func (toolCallHarness) Name() string            { return "fake" }
+func (toolCallHarness) DisplayName() string     { return "Fake" }
+func (toolCallHarness) Binary() (string, error) { return "/bin/true", nil }
+func (toolCallHarness) Run(ctx context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	// Reuse the same raw CallID on every run, simulating a restarted CLI with a reset counter.
+	emit(harness.Event{Type: harness.EventToolUse, CallID: "call-1", Tool: "shell", Text: req.Prompt})
+	emit(harness.Event{Type: harness.EventToolDone, CallID: "call-1", Tool: "shell", IsError: req.Prompt == "fail"})
+	return harness.Result{NativeSessionID: "native-1", Text: "ok"}, nil
+}
+func (toolCallHarness) Compact(context.Context, harness.Request, func(harness.Event)) (harness.Result, error) {
+	return harness.Result{}, nil
+}
+
+func TestToolCallIDPersistsAndStaysUniqueAcrossRestart(t *testing.T) {
+	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "sessions")
+
+	m1 := persistentManager(t, root, dir, toolCallHarness{})
+	p1, err := m1.Input("tools", CreateOptions{Agent: "fake"}, "fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p1.Done()
+	m1.Shutdown()
+
+	m2 := persistentManager(t, root, dir, toolCallHarness{})
+	t.Cleanup(m2.Shutdown)
+	p2, err := m2.Input("tools", CreateOptions{}, "ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p2.Done()
+
+	s, err := m2.Get("tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, _, cancel := s.Subscribe(0)
+	cancel()
+
+	var uses, results []StreamEvent
+	for _, ev := range replay {
+		switch ev.Type {
+		case harness.EventToolUse:
+			uses = append(uses, ev)
+		case harness.EventToolDone:
+			results = append(results, ev)
+		}
+	}
+	if len(uses) != 2 || len(results) != 2 {
+		t.Fatalf("got %d uses and %d results, want 2 each", len(uses), len(results))
+	}
+	if uses[0].CallID == "" || uses[0].CallID != results[0].CallID || !results[0].IsError {
+		t.Fatalf("first tool call = %+v -> %+v", uses[0], results[0])
+	}
+	if uses[1].CallID == "" || uses[1].CallID != results[1].CallID || results[1].IsError {
+		t.Fatalf("second tool call = %+v -> %+v", uses[1], results[1])
+	}
+	if uses[0].CallID == uses[1].CallID {
+		t.Fatalf("call_id collided across restart: both %q", uses[0].CallID)
+	}
+}
 
 func persistentManager(t *testing.T, root, dir string, h harness.Harness) *Manager {
 	t.Helper()

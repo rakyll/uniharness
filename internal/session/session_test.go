@@ -110,7 +110,7 @@ func TestSessionLifecycle(t *testing.T) {
 			seq = append(seq, string(ev.Type)+":"+ev.Status)
 		}
 	}
-	one := "status:running status:completed status:idle"
+	one := "status:running status:idle"
 	want := one + " " + one // two inputs
 	if got := strings.Join(seq, " "); got != want {
 		t.Fatalf("status sequence\n got  %s\n want %s", got, want)
@@ -529,7 +529,7 @@ func TestCompact(t *testing.T) {
 			marked = append(marked, e.Status)
 		}
 	}
-	if strings.Join(marked, ",") != "running,completed" {
+	if strings.Join(marked, ",") != "running,idle" {
 		t.Fatalf("compaction events = %v", marked)
 	}
 	if tr := transcript(events, MaxHandoffBytes); strings.Count(tr, "User:") != 1 || !strings.Contains(tr, "User: hi") {

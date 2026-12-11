@@ -119,6 +119,10 @@ func (e *codexExec) Compact(ctx context.Context, req Request, emit func(Event)) 
 func (e *codexExec) Exited() <-chan struct{} { return e.exited }
 func (e *codexExec) Close()                  { e.once.Do(func() { close(e.exited) }) }
 
+func codexItemFailed(status string, exitCode *int, errRaw json.RawMessage) bool {
+	return status == "failed" || (exitCode != nil && *exitCode != 0) || (len(errRaw) > 0 && string(errRaw) != "null")
+}
+
 type codexParser struct {
 	nativeID string
 	lastMsg  string
@@ -131,13 +135,17 @@ type codexLine struct {
 	ThreadID string `json:"thread_id"`
 	Message  string `json:"message"`
 	Item     *struct {
-		Type    string `json:"type"`
-		Text    string `json:"text"`
-		Command string `json:"command"`
-		Tool    string `json:"tool"`
-		Server  string `json:"server"`
-		Query   string `json:"query"`
-		Message string `json:"message"`
+		ID       string          `json:"id"`
+		Type     string          `json:"type"`
+		Status   string          `json:"status"`
+		ExitCode *int            `json:"exit_code"`
+		Error    json.RawMessage `json:"error"`
+		Text     string          `json:"text"`
+		Command  string          `json:"command"`
+		Tool     string          `json:"tool"`
+		Server   string          `json:"server"`
+		Query    string          `json:"query"`
+		Message  string          `json:"message"`
 	} `json:"item"`
 	Usage *struct {
 		InputTokens       int64 `json:"input_tokens"`
@@ -167,26 +175,31 @@ func (p *codexParser) parseLine(line []byte) []Event {
 		}
 		switch l.Item.Type {
 		case "command_execution":
-			return []Event{{Type: EventToolUse, Tool: "shell", Text: l.Item.Command, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "shell", Text: l.Item.Command, Raw: raw}}
 		case "mcp_tool_call":
-			return []Event{{Type: EventToolUse, Tool: l.Item.Server + "." + l.Item.Tool, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: l.Item.Server + "." + l.Item.Tool, Raw: raw}}
 		case "web_search":
-			return []Event{{Type: EventToolUse, Tool: "web_search", Text: l.Item.Query, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "web_search", Text: l.Item.Query, Raw: raw}}
 		}
 	case "item.completed":
 		if l.Item == nil {
 			return nil
 		}
+		isErr := codexItemFailed(l.Item.Status, l.Item.ExitCode, l.Item.Error)
 		switch l.Item.Type {
 		case "agent_message":
 			p.lastMsg = l.Item.Text
 			return []Event{{Type: EventText, Text: l.Item.Text, Raw: raw}}
 		case "reasoning":
 			return []Event{{Type: EventThinking, Text: l.Item.Text, Raw: raw}}
-		case "command_execution", "mcp_tool_call", "web_search":
-			return []Event{{Type: EventToolDone, Raw: raw}}
+		case "command_execution":
+			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: "shell", IsError: isErr, Raw: raw}}
+		case "mcp_tool_call":
+			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: l.Item.Server + "." + l.Item.Tool, IsError: isErr, Raw: raw}}
+		case "web_search":
+			return []Event{{Type: EventToolDone, CallID: l.Item.ID, Tool: "web_search", IsError: isErr, Raw: raw}}
 		case "file_change":
-			return []Event{{Type: EventToolUse, Tool: "file_change", Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: l.Item.ID, Tool: "file_change", Raw: raw}}
 		case "error":
 			return []Event{{Type: EventError, Text: l.Item.Message, Raw: raw}}
 		}

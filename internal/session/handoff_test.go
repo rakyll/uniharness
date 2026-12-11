@@ -146,18 +146,16 @@ func TestTranscript(t *testing.T) {
 	}
 	events := []StreamEvent{
 		ev(harness.EventText, "", "tail of an input that is no longer retained"),
-		ev(EventStatus, "completed", "old answer"),
-		ev(EventStatus, "idle", ""),
+		ev(EventStatus, "idle", "old answer"),
 		ev(EventStatus, "running", ""),
 		ev(EventInput, "", "one"),
 		{Event: harness.Event{Type: harness.EventToolUse, Tool: "Bash", Text: "go test ./..."}},
 		ev(harness.EventText, "", "partial "),
 		ev(harness.EventText, "", "answer"),
-		{Status: "canceled", Error: "canceled", Event: harness.Event{Type: EventStatus}},
-		ev(EventStatus, "idle", ""),
+		{Status: "idle", Error: "canceled", Event: harness.Event{Type: EventStatus}},
 		ev(EventStatus, "running", ""),
 		ev(EventInput, "", "two"),
-		ev(EventStatus, "completed", "second answer"),
+		ev(EventStatus, "idle", "second answer"),
 	}
 	want := "User: one\n\nAssistant:\n[tool Bash go test ./...]\npartial answer\n[canceled by the user]\n\n" +
 		"User: two\n\nAssistant:\nsecond answer\n\n"

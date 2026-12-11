@@ -225,16 +225,19 @@ func (p *codexAppParser) handleResponse(m codexAppMessage, raw json.RawMessage) 
 
 // codexAppItem is a thread item, in the fields uniharness uses.
 type codexAppItem struct {
-	Type    string          `json:"type"`
-	ID      string          `json:"id"`
-	Text    string          `json:"text"`
-	Summary []string        `json:"summary"`
-	Content json.RawMessage `json:"content"` // []string for reasoning items
-	Command string          `json:"command"`
-	Server  string          `json:"server"`
-	Tool    string          `json:"tool"`
-	Query   string          `json:"query"`
-	Changes json.RawMessage `json:"changes"`
+	Type     string          `json:"type"`
+	ID       string          `json:"id"`
+	Status   string          `json:"status"`
+	ExitCode *int            `json:"exitCode"`
+	Error    json.RawMessage `json:"error"`
+	Text     string          `json:"text"`
+	Summary  []string        `json:"summary"`
+	Content  json.RawMessage `json:"content"` // []string for reasoning items
+	Command  string          `json:"command"`
+	Server   string          `json:"server"`
+	Tool     string          `json:"tool"`
+	Query    string          `json:"query"`
+	Changes  json.RawMessage `json:"changes"`
 }
 
 func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessage) []Event {
@@ -269,14 +272,14 @@ func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessa
 		}
 		switch it := n.Item; it.Type {
 		case "commandExecution":
-			return []Event{{Type: EventToolUse, Tool: "shell", Text: it.Command, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "shell", Text: it.Command, Raw: raw}}
 		case "fileChange":
 			p.changes[it.ID] = it.Changes
-			return []Event{{Type: EventToolUse, Tool: "file_change", Text: changedPaths(it.Changes), Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "file_change", Text: changedPaths(it.Changes), Raw: raw}}
 		case "mcpToolCall":
-			return []Event{{Type: EventToolUse, Tool: it.Server + "." + it.Tool, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: it.Server + "." + it.Tool, Raw: raw}}
 		case "webSearch":
-			return []Event{{Type: EventToolUse, Tool: "web_search", Text: it.Query, Raw: raw}}
+			return []Event{{Type: EventToolUse, CallID: it.ID, Tool: "web_search", Text: it.Query, Raw: raw}}
 		}
 	case "item/completed":
 		if n.Item == nil {
@@ -301,13 +304,13 @@ func (p *codexAppParser) handleNotification(m codexAppMessage, raw json.RawMessa
 			}
 		case "fileChange":
 			delete(p.changes, it.ID)
-			return []Event{{Type: EventToolDone, Tool: "file_change", Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "file_change", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
 		case "commandExecution":
-			return []Event{{Type: EventToolDone, Tool: "shell", Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "shell", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
 		case "mcpToolCall":
-			return []Event{{Type: EventToolDone, Tool: it.Server + "." + it.Tool, Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: it.Server + "." + it.Tool, IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
 		case "webSearch":
-			return []Event{{Type: EventToolDone, Tool: "web_search", Raw: raw}}
+			return []Event{{Type: EventToolDone, CallID: it.ID, Tool: "web_search", IsError: codexItemFailed(it.Status, it.ExitCode, it.Error), Raw: raw}}
 		}
 	case "thread/tokenUsage/updated":
 		if t := n.TokenUsage; t != nil {

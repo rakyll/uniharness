@@ -735,6 +735,24 @@ func (m *Manager) Send(id, input string) (*Pending, error) {
 	return m.send(id, input, nil, "")
 }
 
+// SendWithOptions validates cfg against an existing session (applying any
+// agent or permission mode change once idle) and hands input to its harness.
+// Unlike Input, it returns ErrNotFound if session id does not exist.
+func (m *Manager) SendWithOptions(id string, cfg CreateOptions, input string) (*Pending, error) {
+	if err := ValidateInput(input); err != nil {
+		return nil, err
+	}
+	s, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	sw, pm, err := m.checkConfig(s, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return m.send(id, input, sw, pm)
+}
+
 // Compact asks the session's agent to compact its conversation and returns
 // immediately. The session is running until the agent is done, as it is for
 // an input. Use Pending.Done to wait for it.
@@ -842,6 +860,13 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 			// Final answer and token usage are reported on the terminal result
 			// instead of separate log events so sequence numbers match AgentService.
 			return
+		case harness.EventToolUse, harness.EventToolDone:
+			if ev.CallID != "" {
+				// Scope by the run's first seq (monotonically restored from
+				// events.jsonl) so call_id stays unique within the session even
+				// when a restarted harness reuses counter-based IDs.
+				ev.CallID = fmt.Sprintf("%d:%s", p.firstSeq, ev.CallID)
+			}
 		case harness.EventText:
 			if ev.Text != "" {
 				sawText = true
@@ -886,9 +911,9 @@ func (m *Manager) run(ctx context.Context, p *Pending, req harness.Request) {
 			s.publishLocked(harness.Event{Type: harness.EventText, Text: res.Output})
 		}
 	}
-	s.publishStatusLocked(string(res.Status), res.Error, p.compact, harness.Event{Type: EventStatus, Text: res.Output, Usage: res.Usage})
 	if s.status != StatusClosed {
-		s.setStatusLocked(StatusIdle)
+		s.status = StatusIdle
+		s.publishStatusLocked(string(StatusIdle), res.Error, p.compact, harness.Event{Type: EventStatus, Text: res.Output, Usage: res.Usage})
 	}
 	s.cancel = nil
 	s.saveLocked()
@@ -1208,8 +1233,7 @@ func (m *Manager) restore() {
 		if s.last != nil && s.last.Status == ResultRunning {
 			now := time.Now().UTC()
 			s.last.Status, s.last.Error, s.last.FinishedAt = ResultFailed, "uniharness restarted", &now
-			s.publishStatusLocked(string(ResultFailed), s.last.Error, false, harness.Event{Type: EventStatus})
-			s.publishStatusLocked(string(StatusIdle), "", false, harness.Event{Type: EventStatus})
+			s.publishStatusLocked(string(StatusIdle), s.last.Error, false, harness.Event{Type: EventStatus})
 			s.saveLocked()
 		}
 		s.mu.Unlock()

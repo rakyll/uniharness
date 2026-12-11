@@ -37,7 +37,7 @@ const (
 
 // Config configures the server.
 type Config struct {
-	// Agent is the registered harness name served by AgentService. Required.
+	// Agent is the default registered harness name served by AgentService. Required.
 	Agent string
 	// DisallowUI turns off the web UI and its /ui/api/ bridge.
 	DisallowUI bool
@@ -115,16 +115,47 @@ func isGRPCContentType(ct string) bool {
 
 // ---- AgentService RPCs ------------------------------------------------------
 
-// Send sends an input to a session, creating it if it does not exist, and
-// returns the session in STATUS_RUNNING without waiting for the agent. Callers
-// may set the incoming gRPC metadata header "x-agent" to choose (or switch to)
-// a registered harness instead of the server's default.
+// CreateSession creates a new idle session. Callers may set the incoming gRPC
+// metadata header "x-agent" to choose a registered harness instead of the
+// server's default.
+func (s *Server) CreateSession(ctx context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
+	agent, err := agentFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pb, _, err := s.createSession(req, agent)
+	return pb, err
+}
+
+func (s *Server) createSession(req *v1alpha1.CreateSessionRequest, agent string) (*v1alpha1.Session, string, error) {
+	if _, err := normalizeAtespace(req.GetAtespace()); err != nil {
+		return nil, "", err
+	}
+	id := req.GetSessionId()
+	if id != "" && !isUUID(id) {
+		return nil, "", status.Error(codes.InvalidArgument, "session_id must be a UUID")
+	}
+	if agent == "" {
+		agent = s.agent.Name()
+	}
+	sess, err := s.mgr.Create(session.CreateOptions{ID: id, Agent: agent})
+	if err != nil {
+		return nil, "", s.grpcError(err)
+	}
+	info := sess.Info()
+	return sessionToProto(info), info.Agent, nil
+}
+
+// Send sends an input to an existing session and returns the session in
+// SESSION_STATE_RUNNING without waiting for the agent. Callers may set the
+// incoming gRPC metadata header "x-agent" to switch an idle session to another
+// registered harness.
 func (s *Server) Send(ctx context.Context, req *v1alpha1.SendRequest) (*v1alpha1.Session, error) {
 	agent, err := agentFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	pb, _, err := s.send(req, agent, false)
+	pb, _, err := s.send(req, agent)
 	return pb, err
 }
 
@@ -147,13 +178,10 @@ func agentFromContext(ctx context.Context) (string, error) {
 	return agent, nil
 }
 
-func (s *Server) send(req *v1alpha1.SendRequest, agent string, allowPermChange bool) (*v1alpha1.Session, string, error) {
-	if _, err := normalizeAtespace(req.GetAtespace()); err != nil {
+func (s *Server) send(req *v1alpha1.SendRequest, agent string) (*v1alpha1.Session, string, error) {
+	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	if err != nil {
 		return nil, "", err
-	}
-	id := req.GetSessionId()
-	if id != "" && !isUUID(id) {
-		return nil, "", status.Error(codes.InvalidArgument, "session_id must be a UUID")
 	}
 	if req.GetInput() == nil {
 		return nil, "", status.Error(codes.InvalidArgument, "input is required")
@@ -162,18 +190,7 @@ func (s *Server) send(req *v1alpha1.SendRequest, agent string, allowPermChange b
 	if err != nil {
 		return nil, "", err
 	}
-	if id != "" {
-		if existing, err := s.mgr.Get(id); err == nil {
-			if !allowPermChange && pm != "" && string(existing.Info().PermissionMode) != pm {
-				return nil, "", status.Errorf(codes.FailedPrecondition, "session %q already exists with a different permission_mode", id)
-			}
-		} else if agent == "" {
-			agent = s.agent.Name()
-		}
-	} else if agent == "" {
-		agent = s.agent.Name()
-	}
-	p, err := s.mgr.Input(id, session.CreateOptions{
+	p, err := s.mgr.SendWithOptions(id, session.CreateOptions{
 		Agent:          agent,
 		PermissionMode: pm,
 	}, req.GetInput().GetText())
@@ -182,7 +199,7 @@ func (s *Server) send(req *v1alpha1.SendRequest, agent string, allowPermChange b
 	}
 	info := p.Session().Info()
 	pb := sessionToProto(info)
-	pb.Status = v1alpha1.Status_STATUS_RUNNING
+	pb.State = v1alpha1.SessionState_SESSION_STATE_RUNNING
 	return pb, info.Agent, nil
 }
 
@@ -200,7 +217,7 @@ func (s *Server) GetSession(ctx context.Context, req *v1alpha1.GetSessionRequest
 }
 
 // StreamEvents replays retained session events with seq > since_seq and then
-// streams new events until STATUS_CLOSED.
+// streams new events until SESSION_STATE_CLOSED.
 func (s *Server) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.ServerStreamingServer[v1alpha1.Event]) error {
 	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
@@ -319,8 +336,12 @@ func (s *Server) CompactSession(ctx context.Context, req *v1alpha1.CompactSessio
 	if res.Status == session.ResultFailed && res.Output != "" {
 		res.Error = res.Output
 	}
+	state := v1alpha1.SessionState_SESSION_STATE_IDLE
+	if p.Session().Info().Status == session.StatusClosed {
+		state = v1alpha1.SessionState_SESSION_STATE_CLOSED
+	}
 	resp := &v1alpha1.CompactionResponse{
-		Status:    statusToProto(string(res.Status)),
+		State:     state,
 		Usage:     usageToProto(res.Usage),
 		Error:     res.Error,
 		StartTime: timestamppb.New(res.StartedAt),
@@ -414,9 +435,7 @@ func isUUID(s string) bool {
 
 func permissionModeFromProto(m v1alpha1.PermissionMode) (string, error) {
 	switch m {
-	case v1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED:
-		return "", nil
-	case v1alpha1.PermissionMode_PERMISSION_MODE_ASK:
+	case v1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED, v1alpha1.PermissionMode_PERMISSION_MODE_ASK:
 		return string(harness.PermissionAsk), nil
 	case v1alpha1.PermissionMode_PERMISSION_MODE_ACCEPT_EDITS:
 		return string(harness.PermissionAcceptEdits), nil
@@ -427,35 +446,16 @@ func permissionModeFromProto(m v1alpha1.PermissionMode) (string, error) {
 	}
 }
 
-func permissionModeToProto(m harness.PermissionMode) v1alpha1.PermissionMode {
-	switch m {
-	case harness.PermissionAsk:
-		return v1alpha1.PermissionMode_PERMISSION_MODE_ASK
-	case harness.PermissionAcceptEdits:
-		return v1alpha1.PermissionMode_PERMISSION_MODE_ACCEPT_EDITS
-	case harness.PermissionBypass:
-		return v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS
-	default:
-		return v1alpha1.PermissionMode_PERMISSION_MODE_UNSPECIFIED
-	}
-}
-
-func statusToProto(st string) v1alpha1.Status {
+func sessionStateToProto(st string) v1alpha1.SessionState {
 	switch st {
 	case string(session.StatusIdle):
-		return v1alpha1.Status_STATUS_IDLE
+		return v1alpha1.SessionState_SESSION_STATE_IDLE
 	case string(session.StatusRunning):
-		return v1alpha1.Status_STATUS_RUNNING
-	case string(session.ResultCompleted):
-		return v1alpha1.Status_STATUS_COMPLETED
-	case string(session.ResultFailed):
-		return v1alpha1.Status_STATUS_FAILED
-	case string(session.ResultCanceled):
-		return v1alpha1.Status_STATUS_CANCELED
+		return v1alpha1.SessionState_SESSION_STATE_RUNNING
 	case string(session.StatusClosed):
-		return v1alpha1.Status_STATUS_CLOSED
+		return v1alpha1.SessionState_SESSION_STATE_CLOSED
 	default:
-		return v1alpha1.Status_STATUS_UNSPECIFIED
+		return v1alpha1.SessionState_SESSION_STATE_UNSPECIFIED
 	}
 }
 
@@ -484,12 +484,11 @@ func rawJSONToStruct(raw json.RawMessage) *structpb.Struct {
 
 func sessionToProto(in session.Info) *v1alpha1.Session {
 	pb := &v1alpha1.Session{
-		Id:             in.ID,
-		Atespace:       defaultAtespace,
-		Status:         statusToProto(string(in.Status)),
-		PermissionMode: permissionModeToProto(in.PermissionMode),
-		CreateTime:     timestamppb.New(in.CreatedAt),
-		UpdateTime:     timestamppb.New(in.UpdatedAt),
+		Id:         in.ID,
+		Atespace:   defaultAtespace,
+		State:      sessionStateToProto(string(in.Status)),
+		CreateTime: timestamppb.New(in.CreatedAt),
+		UpdateTime: timestamppb.New(in.UpdatedAt),
 	}
 	for _, pp := range in.PendingPermissions {
 		pb.PendingPermissions = append(pb.PendingPermissions, &v1alpha1.PermissionRequest{
@@ -510,8 +509,8 @@ func eventToProto(ev session.StreamEvent) (*v1alpha1.Event, bool) {
 	}
 	switch ev.Type {
 	case session.EventStatus:
-		pb.Type = &v1alpha1.Event_Status{Status: &v1alpha1.StatusEvent{
-			Status:     statusToProto(ev.Status),
+		pb.Type = &v1alpha1.Event_State{State: &v1alpha1.SessionStateEvent{
+			State:      sessionStateToProto(ev.Status),
 			Compaction: ev.Compaction,
 			Error:      ev.Error,
 			Usage:      usageToProto(ev.Usage),
@@ -523,9 +522,17 @@ func eventToProto(ev session.StreamEvent) (*v1alpha1.Event, bool) {
 	case harness.EventThinking:
 		pb.Type = &v1alpha1.Event_Thinking{Thinking: &v1alpha1.ThinkingEvent{Text: ev.Text}}
 	case harness.EventToolUse:
-		pb.Type = &v1alpha1.Event_ToolUse{ToolUse: &v1alpha1.ToolUseEvent{Tool: ev.Tool, Text: ev.Text}}
+		pb.Type = &v1alpha1.Event_ToolUse{ToolUse: &v1alpha1.ToolUseEvent{
+			CallId: ev.CallID,
+			Tool:   ev.Tool,
+			Text:   ev.Text,
+		}}
 	case harness.EventToolDone:
-		pb.Type = &v1alpha1.Event_ToolResult{ToolResult: &v1alpha1.ToolResultEvent{Tool: ev.Tool}}
+		pb.Type = &v1alpha1.Event_ToolResult{ToolResult: &v1alpha1.ToolResultEvent{
+			CallId:  ev.CallID,
+			Tool:    ev.Tool,
+			IsError: ev.IsError,
+		}}
 	case harness.EventError:
 		pb.Type = &v1alpha1.Event_Error{Error: &v1alpha1.ErrorEvent{Text: ev.Text}}
 	case session.EventPermissionRequest:
@@ -561,6 +568,8 @@ func (s *Server) grpcError(err error) error {
 		return status.Error(codes.NotFound, "session not found")
 	case errors.Is(err, session.ErrNoPermission):
 		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, session.ErrExists):
+		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrNotRunning), errors.Is(err, session.ErrClosed):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, session.ErrConflict):

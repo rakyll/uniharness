@@ -112,10 +112,8 @@ code, pre, .mono { font-family: var(--mono); font-feature-settings: "calt" 0; }
   padding: 12px 8px;
   gap: 2px;
 }
-.brand { font-weight: 600; font-size: 16px; padding: 4px 10px 12px; display: flex; align-items: baseline; gap: 8px; }
-.brand:has(+ .workdir:not([hidden])) { padding-bottom: 2px; }
-.workdir { padding: 0 10px 12px; font: 11px/1.4 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
-.server { font-weight: 400; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+.workdir { padding: 4px 10px 12px; font: 11px/1.4 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.server { padding: 0 10px 6px; font-weight: 400; font-size: 11px; color: var(--muted); font-family: var(--mono); }
 .new-session {
   display: flex;
   align-items: baseline;
@@ -163,7 +161,7 @@ code, pre, .mono { font-family: var(--mono); font-feature-settings: "calt" 0; }
 .sessions .s-delete .label { font-size: 12px; }
 .s-title { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sessions .none { color: var(--muted); font-size: 13px; padding: 4px 10px; }
-.agents { padding: 10px; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+.agents { padding: 10px 10px 4px; display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
 .agents > div { cursor: help; }
 .agents .on::before { content: "● "; color: var(--ok); }
 .agents .off::before { content: "○ "; }
@@ -336,7 +334,7 @@ details.tool .json { margin-top: 6px; }
 .ev-turn:first-child { margin-top: 2px; }
 .ev-turn::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
 .event-list.filtered .ev-turn { display: none; }
-.b-status { color: var(--c-status); }
+.b-state { color: var(--c-status); }
 .b-input { color: var(--c-status); }
 .b-output { color: var(--c-text); }
 .b-thinking { color: var(--c-thinking); }
