@@ -206,14 +206,7 @@ kbd {
 .main.fresh .composer { order: 2; padding: 0; }
 .main.fresh .starters { order: 3; }
 .main.fresh .thread { display: none; }
-.greeting {
-  margin: 0;
-  font: 600 11.5px/1.2 var(--mono);
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  color: var(--accent);
-}
-.welcome h1 { font: 600 40px/1.08 var(--display); letter-spacing: -0.03em; margin: 10px 0 26px; text-wrap: balance; }
+.welcome h1 { font: 600 40px/1.08 var(--display); letter-spacing: -0.03em; margin: 0 0 26px; text-wrap: balance; }
 .starters { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; }
 .starter {
   text-align: left;
