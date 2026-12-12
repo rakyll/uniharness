@@ -218,15 +218,15 @@ kbd {
 .starter {
   text-align: left;
   border: 0;
-  background: var(--panel);
-  border-radius: 12px;
-  padding: 10px 14px;
+  background: transparent;
+  border-radius: 10px;
+  padding: 8px 12px;
   font-size: 13.5px;
   line-height: 1.45;
   color: var(--soft);
-  transition: background 0.15s, color 0.15s, transform 0.15s;
+  transition: background 0.15s, color 0.15s;
 }
-.starter:hover { background: var(--bubble); color: var(--text); transform: translateY(-1px); }
+.starter:hover { background: var(--hover); color: var(--text); }
 
 /* ---- thread ---- */
 
