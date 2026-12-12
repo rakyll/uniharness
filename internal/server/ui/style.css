@@ -104,31 +104,55 @@ kbd {
   background: var(--ground);
 }
 .brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 16px; }
-.brand-cube { width: 18px; height: 18px; perspective: 80px; display: inline-grid; place-items: center; flex: none; }
+.brand-cube { width: 20px; height: 20px; perspective: 90px; display: inline-grid; place-items: center; flex: none; }
 .cube {
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   position: relative;
   transform-style: preserve-3d;
   transform: rotateX(-24deg) rotateY(32deg);
-  animation: spin-cube 9s linear infinite;
+  animation: spin-cube 11s linear infinite;
 }
 .cube .face {
   position: absolute;
   inset: 0;
-  border: 1.5px solid var(--accent);
-  background: var(--accent-soft);
+  border: 1.25px solid color-mix(in srgb, var(--accent) 55%, var(--muted));
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   border-radius: 2px;
 }
-.cube .f-front { transform: translateZ(6px); }
-.cube .f-back { transform: rotateY(180deg) translateZ(6px); }
-.cube .f-right { transform: rotateY(90deg) translateZ(6px); }
-.cube .f-left { transform: rotateY(-90deg) translateZ(6px); }
-.cube .f-top { transform: rotateX(90deg) translateZ(6px); }
-.cube .f-bottom { transform: rotateX(-90deg) translateZ(6px); }
+.cube .f-front { transform: translateZ(7px); }
+.cube .f-back { transform: rotateY(180deg) translateZ(7px); }
+.cube .f-right { transform: rotateY(90deg) translateZ(7px); }
+.cube .f-left { transform: rotateY(-90deg) translateZ(7px); }
+.cube .f-top { transform: rotateX(90deg) translateZ(7px); }
+.cube .f-bottom { transform: rotateX(-90deg) translateZ(7px); }
+.cube-inner {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 6px;
+  height: 6px;
+  transform-style: preserve-3d;
+  animation: spin-cube-inner 6.5s linear infinite;
+}
+.cube-inner .face {
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  border-radius: 1px;
+}
+.cube-inner .f-front { transform: translateZ(3px); }
+.cube-inner .f-back { transform: rotateY(180deg) translateZ(3px); }
+.cube-inner .f-right { transform: rotateY(90deg) translateZ(3px); }
+.cube-inner .f-left { transform: rotateY(-90deg) translateZ(3px); }
+.cube-inner .f-top { transform: rotateX(90deg) translateZ(3px); }
+.cube-inner .f-bottom { transform: rotateX(-90deg) translateZ(3px); }
 @keyframes spin-cube {
   from { transform: rotateX(-24deg) rotateY(0deg); }
   to { transform: rotateX(-24deg) rotateY(360deg); }
+}
+@keyframes spin-cube-inner {
+  from { transform: rotateX(35deg) rotateY(360deg); }
+  to { transform: rotateX(35deg) rotateY(0deg); }
 }
 .brand-name { font: 600 16px var(--display); letter-spacing: -0.02em; }
 .side-action {
