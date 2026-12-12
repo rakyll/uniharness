@@ -3,6 +3,7 @@ package harness
 import (
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 )
 
 // toolSummaryKeys are the argument names, in priority order, that best
@@ -42,7 +43,13 @@ func toolSummary(input json.RawMessage) string {
 		}
 		if s = strings.TrimSpace(s); s != "" {
 			if len(s) > maxToolSummary {
-				s = s[:maxToolSummary] + "…"
+				// Cut on a character boundary: the summary is sent in
+				// protobuf string fields, which reject invalid UTF-8.
+				n := maxToolSummary
+				for n > 0 && !utf8.RuneStart(s[n]) {
+					n--
+				}
+				s = s[:n] + "…"
 			}
 			return s
 		}

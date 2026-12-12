@@ -190,10 +190,13 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// String returns the tail as valid UTF-8: it ends up in error messages sent
+// in protobuf string fields, which reject anything else. A character cut in
+// half at the start of the tail is dropped, as are bytes that are not text.
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return string(t.buf)
+	return strings.ToValidUTF8(string(t.buf), "")
 }
 
 // lookBinary resolves the executable for a harness: an explicit override

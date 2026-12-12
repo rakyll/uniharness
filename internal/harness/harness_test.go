@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func feed(p lineParser, lines string) []Event {
@@ -136,5 +137,33 @@ func TestToolSummary(t *testing.T) {
 		if got := toolSummary(json.RawMessage(in)); got != want {
 			t.Errorf("toolSummary(%s) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Truncated text ends up in protobuf string fields, which reject invalid
+// UTF-8, so a cut must never split a multibyte character.
+func TestToolSummaryTruncatesOnRuneBoundary(t *testing.T) {
+	// 'é' is two bytes; the leading "x" puts one astride the byte limit.
+	cmd := "x" + strings.Repeat("é", maxToolSummary)
+	in, _ := json.Marshal(map[string]string{"command": cmd})
+	got := toolSummary(in)
+	if !utf8.ValidString(got) {
+		t.Fatalf("toolSummary returned invalid UTF-8: %q", got[len(got)-8:])
+	}
+	if !strings.HasSuffix(got, "…") || len(got) > maxToolSummary+len("…") {
+		t.Fatalf("toolSummary not truncated: %d bytes", len(got))
+	}
+}
+
+func TestTailBufferStringIsValidUTF8(t *testing.T) {
+	tb := &tailBuffer{max: 5}
+	tb.Write([]byte("ééé")) // 6 bytes: the tail starts inside the first 'é'
+	if got := tb.String(); got != "éé" {
+		t.Fatalf("tail = %q, want %q", got, "éé")
+	}
+	tb = &tailBuffer{max: 16}
+	tb.Write([]byte("bad \xff byte"))
+	if got := tb.String(); !utf8.ValidString(got) {
+		t.Fatalf("tail is invalid UTF-8: %q", got)
 	}
 }
