@@ -92,14 +92,14 @@ kbd {
 
 /* ---- layout ---- */
 
-.app { display: flex; height: 100%; padding: 8px; gap: 8px; }
+.app { display: flex; height: 100%; padding: 0; gap: 0; }
 
 .sidebar {
   width: 224px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  padding: 8px 6px 6px;
+  padding: 14px 10px 12px;
   gap: 2px;
   background: var(--ground);
 }
@@ -194,8 +194,8 @@ kbd {
 .workdir { font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .server { font: 11px/1.45 var(--mono); color: var(--muted); opacity: 0.8; }
 
-.main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; background: var(--sheet); border-radius: 14px; }
-.inspector { background: var(--ground); border-radius: 14px; }
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; background: var(--sheet); }
+.inspector { background: var(--ground); }
 .scroll { flex: 1; overflow-y: auto; }
 
 /* ---- welcome: greeting, the message box, then things to try ---- */
