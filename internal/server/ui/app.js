@@ -1029,7 +1029,7 @@ function addListRow(e) {
   if (e.type === "state" && stripEnum(e.payload.state, "SESSION_STATE_") === "running") {
     if (!e.payload.compaction) list.turn = (list.turn || 0) + 1;
     list.start = Date.parse(e.time);
-    box.appendChild(el("div", "ev-turn", e.payload.compaction ? "Compaction" : `Input ${list.turn}`));
+    box.appendChild(el("div", "ev-turn", e.payload.compaction ? "Compaction" : ""));
   }
   if (list.last && GROUPABLE.has(e.type) && list.last.g.type === e.type) {
     const g = list.last.g;
@@ -1068,7 +1068,7 @@ function rebuildList() {
     if (e.type === "state" && stripEnum(e.payload.state, "SESSION_STATE_") === "running") {
       start = Date.parse(e.time);
       if (!e.payload.compaction) turn++;
-      rows.push(el("div", "ev-turn", e.payload.compaction ? "Compaction" : `Input ${turn}`));
+      rows.push(el("div", "ev-turn", e.payload.compaction ? "Compaction" : ""));
       last = null;
     }
     if (last && GROUPABLE.has(e.type) && last.g.type === e.type) {
