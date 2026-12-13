@@ -160,7 +160,6 @@ http://127.0.0.1:7777/ui/ with `WORKDIR` mounted. It passes `GEMINI_API_KEY`,
 | `-agent-idle-timeout` | `10m` | Stop a session's agent process after it has been idle this long |
 | `-disallow-ui` | `false` | Do not serve the web UI under `/ui/` |
 | `-tls-cert`, `-tls-key` | | Serve TLS |
-| `-agy-bin`, `-claude-bin`, `-codex-bin` | from `PATH` | Agent binaries |
 
 ## Security
 

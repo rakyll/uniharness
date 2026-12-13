@@ -41,9 +41,6 @@ func run() error {
 		configDir        = flag.String("config-dir", "", `directory where uniharness keeps its files, such as sessions (default "~/.uniharness"; "none" keeps everything in memory)`)
 		tlsCert          = flag.String("tls-cert", "", "TLS certificate file")
 		tlsKey           = flag.String("tls-key", "", "TLS key file")
-		agyBin           = flag.String("agy-bin", "", "path to the agy binary (default: PATH lookup)")
-		claudeBin        = flag.String("claude-bin", "", "path to the claude binary (default: PATH lookup)")
-		codexBin         = flag.String("codex-bin", "", "path to the codex binary (default: PATH lookup)")
 		workDir          = flag.String("workdir", "", "directory the agent works in (default: current directory)")
 		disallowUI       = flag.Bool("disallow-ui", false, "do not serve the web UI under /ui/")
 	)
@@ -53,9 +50,9 @@ func run() error {
 	slog.SetDefault(log)
 
 	allAgents := []harness.Harness{
-		&harness.Antigravity{Path: *agyBin},
-		&harness.Claude{Path: *claudeBin},
-		&harness.Codex{Path: *codexBin},
+		&harness.Antigravity{},
+		&harness.Claude{},
+		&harness.Codex{},
 	}
 	agent, err := selectAgent(*agentName, allAgents...)
 	if err != nil {
