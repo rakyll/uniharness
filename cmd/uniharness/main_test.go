@@ -2,25 +2,16 @@ package main
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/rakyll/uniharness/internal/harness"
 )
 
-type stubHarness struct {
-	name      string
-	installed bool
-}
+type stubHarness struct{ name string }
 
-func (s stubHarness) Name() string        { return s.name }
-func (s stubHarness) DisplayName() string { return s.name }
-func (s stubHarness) Binary() (string, error) {
-	if !s.installed {
-		return "", errors.New("not installed")
-	}
-	return "/usr/bin/" + s.name, nil
-}
+func (s stubHarness) Name() string            { return s.name }
+func (s stubHarness) DisplayName() string     { return s.name }
+func (s stubHarness) Binary() (string, error) { return "/usr/bin/" + s.name, nil }
 func (s stubHarness) Run(context.Context, harness.Request, func(harness.Event)) (harness.Result, error) {
 	return harness.Result{}, nil
 }
@@ -30,9 +21,9 @@ func (s stubHarness) Compact(context.Context, harness.Request, func(harness.Even
 
 func TestSelectAgent(t *testing.T) {
 	all := []harness.Harness{
-		stubHarness{name: "agy", installed: false},
-		stubHarness{name: "claude", installed: true},
-		stubHarness{name: "codex", installed: true},
+		stubHarness{name: "agy"},
+		stubHarness{name: "claude"},
+		stubHarness{name: "codex"},
 	}
 	for _, tc := range []struct {
 		name string

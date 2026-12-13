@@ -106,9 +106,6 @@ type PermissionDecision struct {
 	Message string // optional reason, shown to the agent on denial
 }
 
-// deny is the decision used when nobody answered.
-func deny(msg string) PermissionDecision { return PermissionDecision{Message: msg} }
-
 // Result summarizes how a harness handled one input.
 type Result struct {
 	NativeSessionID string `json:"-"` // internal: used to resume the harness session
