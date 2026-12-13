@@ -34,7 +34,7 @@ func main() {
 func run() error {
 	var (
 		addr             = flag.String("addr", "127.0.0.1:7777", "listen address; the API has no authentication, so keep it on loopback")
-		agentName        = flag.String("agent", "", "default agent for gRPC AgentService sessions: agy, claude or codex (default: first installed)")
+		agentName        = flag.String("agent", "agy", "default agent for gRPC AgentService sessions: agy, claude or codex")
 		allowBypass      = flag.Bool("allow-bypass", false, `allow sessions with PERMISSION_MODE_BYPASS (agent runs tools without approval)`)
 		agentIdleTimeout = flag.Duration("agent-idle-timeout", 10*time.Minute, "stop a session's agent process after it has been idle this long (it restarts on the next input)")
 		runTimeout       = flag.Duration("run-timeout", 30*time.Minute, "maximum time an agent may spend on one run (input or compaction)")
@@ -203,27 +203,16 @@ func serveMuxed(ctx context.Context, addr, tlsCert, tlsKey string, handler http.
 	return nil
 }
 
-// selectAgent picks the harness named by -agent, or the first installed
-// harness in order when name is empty.
+// selectAgent picks the harness named by -agent.
 func selectAgent(name string, all ...harness.Harness) (harness.Harness, error) {
 	var names []string
 	for _, h := range all {
-		names = append(names, h.Name())
-	}
-	if strings.TrimSpace(name) != "" {
-		for _, h := range all {
-			if h.Name() == name {
-				return h, nil
-			}
-		}
-		return nil, fmt.Errorf("-agent: unknown agent %q (want one of %s)", name, strings.Join(names, ", "))
-	}
-	for _, h := range all {
-		if _, err := h.Binary(); err == nil {
+		if h.Name() == name {
 			return h, nil
 		}
+		names = append(names, h.Name())
 	}
-	return nil, fmt.Errorf("no agent installed (install one of %s, or set -agent)", strings.Join(names, ", "))
+	return nil, fmt.Errorf("-agent: unknown agent %q (want one of %s)", name, strings.Join(names, ", "))
 }
 
 func isLoopback(host string) bool {

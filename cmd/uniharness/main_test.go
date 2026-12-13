@@ -38,8 +38,8 @@ func TestSelectAgent(t *testing.T) {
 		name string
 		want string // "" means error
 	}{
-		{"", "claude"},
-		{" ", "claude"},
+		{"", ""},
+		{" ", ""},
 		{"agy", "agy"},
 		{"claude", "claude"},
 		{"codex", "codex"},
@@ -50,11 +50,6 @@ func TestSelectAgent(t *testing.T) {
 		if (err != nil) != (tc.want == "") || (err == nil && got.Name() != tc.want) {
 			t.Errorf("selectAgent(%q) = %v, %v; want %q", tc.name, got, err, tc.want)
 		}
-	}
-
-	none := []harness.Harness{stubHarness{name: "agy"}, stubHarness{name: "claude"}}
-	if _, err := selectAgent("", none...); err == nil {
-		t.Fatal("selectAgent with no installed agents succeeded; want error")
 	}
 }
 

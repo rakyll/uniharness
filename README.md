@@ -56,8 +56,7 @@ Then open http://127.0.0.1:7777/ui/ and send a message.
 uniharness serves the `ax.v1alpha1.AgentService` gRPC API, defined in
 [`api/v1alpha1/agent_service.proto`](api/v1alpha1/agent_service.proto). It
 listens on `127.0.0.1:7777` (h2c when TLS is unset; pass `-tls-cert` and
-`-tls-key` for TLS). Without `-agent`, it picks the first installed agent CLI
-in order (`agy`, `claude`, `codex`).
+`-tls-key` for TLS). Without `-agent`, sessions use `agy`.
 
 ```sh
 # Create a session (pass -H 'x-agent: …' for agy, claude or codex to override -agent):
@@ -153,7 +152,7 @@ http://127.0.0.1:7777/ui/ with `WORKDIR` mounted. It passes `GEMINI_API_KEY`,
 | Flag | Default | Description |
 |---|---|---|
 | `-addr` | `127.0.0.1:7777` | Listen address |
-| `-agent` | first installed | Default agent for gRPC sessions: `agy`, `claude` or `codex` |
+| `-agent` | `agy` | Default agent for gRPC sessions: `agy`, `claude` or `codex` |
 | `-workdir` | current directory | Directory the agent works in |
 | `-allow-bypass` | `false` | Allow `PERMISSION_MODE_BYPASS` |
 | `-run-timeout` | `30m` | Maximum time for one run (input or compaction) |
